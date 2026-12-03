@@ -138,6 +138,9 @@ jobs:
             echo "ℹ️ 无历史新闻缓存（首次运行/缓存缺失），将全新抓取"
             rm -f data/news_cache.json
           fi
+          # 字节数≠有效性：打印条目数 / 最新 saved_at / TTL 判定，
+          # 避免"恢复成功 865308 bytes"掩盖整份 2 个月前的陈旧缓存。
+          python tools/refresh_news_cache.py --inspect
 
       - name: 设置日期与触发时段环境变量
         env:
@@ -174,6 +177,17 @@ jobs:
           key: stock-data-${{ env.TODAY }}
           restore-keys: |
             stock-data-
+
+      # 零 LLM 模式下 main.py 被跳过、ci_emit.py 也不产出新闻，
+      # 若没有独立抓取步，_save_cache 永不触发，缓存会永远停在首次快照，
+      # 而恢复/发布步只是把同一份陈旧文件反复搬运。此步放在 cache restore
+      # 之后（避免被旧快照覆盖），抓到新条目后由发布步推回 ci-reports。
+      - name: 刷新新闻缓存（零 LLM / 零 Key 直连）
+        run: |
+          echo "--- 刷新前缓存状态（cache restore 后）---"
+          python tools/refresh_news_cache.py --inspect
+          echo "--- 四路直连抓取并写缓存 ---"
+          python tools/refresh_news_cache.py --refresh
 
       - name: Key 连通性预检
         run: |

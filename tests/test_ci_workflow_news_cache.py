@@ -1,0 +1,121 @@
+# -*- coding: utf-8 -*-
+"""CI 新闻缓存刷新链路契约测试。
+
+钉死三件事：
+1. 恢复步有可读的时效日志（saved_at / 条数 / TTL 判定），"恢复成功 N bytes" 不再掩盖陈旧缓存；
+2. 独立刷新步位于 actions/cache@v5 之后、发布步之前，且调用 --refresh；
+3. --inspect 只读、--refresh 失败不阻断（返回 0）且保留原缓存。
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WF = os.path.join(ROOT, ".github", "workflows", "local-ci-reports.yml")
+SCRIPT = os.path.join(ROOT, "tools", "refresh_news_cache.py")
+
+_pass = 0
+_fail = 0
+
+
+def check(cond, name, detail=""):
+    global _pass, _fail
+    if cond:
+        _pass += 1
+        print("PASS", name)
+    else:
+        _fail += 1
+        print("FAIL", name, detail)
+
+
+def rd(path):
+    with io.open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("ci_refresh_news_cache", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+print("[1] workflow 步骤顺序：恢复日志 -> cache restore -> 刷新 -> 发布")
+wf = rd(WF)
+needles = [
+    "python tools/refresh_news_cache.py --inspect",
+    "uses: actions/cache@v5",
+    "- name: 刷新新闻缓存（零 LLM / 零 Key 直连）",
+    "python tools/refresh_news_cache.py --refresh",
+    "git add -f data/news_cache.json",
+]
+positions = []
+for needle in needles:
+    check(needle in wf, "workflow 含: " + needle[:52])
+    positions.append(wf.find(needle) if needle in wf else -1)
+if all(p >= 0 for p in positions):
+    check(positions == sorted(positions), "先补日志、再抓新闻、最后发布（顺序正确）",
+          str(positions))
+else:
+    check(False, "先补日志、再抓新闻、最后发布（顺序正确）", "缺步骤")
+
+print("[2] 刷新脚本契约")
+src = rd(SCRIPT)
+check('search("__global__", max_results=50' in src,
+      "复用 DirectNewsSearchProvider 抓全市场全局快照")
+check("保留原缓存" in src and "return 0" in src,
+      "抓取失败时保留原缓存且不阻断 CI")
+check("--inspect" in src and "--refresh" in src, "两种模式均可用")
+check("CACHE_MAX_AGE_SECONDS" in src, "TTL 与消费端同源（不写死独立阈值）")
+
+print("[3] --inspect 输出：陈旧/新鲜缓存判定")
+mod = load_script()
+tmpd = tempfile.mkdtemp(prefix="ci_news_cache_test_")
+probe = os.path.join(tmpd, "news_cache.json")
+
+
+def capture(path):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        stat = mod.inspect_cache(path)
+    return buf.getvalue(), stat
+
+
+old = time.time() - 65 * 86400
+stale = {
+    "__global__": {"saved_at": old, "query": "__global__",
+                   "provider": "DirectNews", "success": True,
+                   "results": [{"title": "old-news"}]},
+}
+with io.open(probe, "w", encoding="utf-8") as fh:
+    json.dump(stale, fh, ensure_ascii=False)
+out, stat = capture(probe)
+check("全部条目已过期" in out, "陈旧缓存明确标为过期")
+check("saved_at" in out and "距今" in out, "打印最新 saved_at 与距今小时")
+check(stat["entries"] == 1 and stat["fresh"] == 0, "统计：1 条、0 条有效")
+
+fresh = {"__global__": {"saved_at": time.time(), "query": "__global__",
+                        "provider": "DirectNews", "success": True,
+                        "results": [{"title": "fresh"}] * 12}}
+with io.open(probe, "w", encoding="utf-8") as fh:
+    json.dump(fresh, fh, ensure_ascii=False)
+out, stat = capture(probe)
+check("缓存有效" in out and "__global__ 新闻条数: 12" in out,
+      "新鲜缓存判定有效且条数可见")
+check(stat["fresh"] == 1 and stat["global_results"] == 12, "统计：1 条有效、12 条新闻")
+
+print("[4] 坏缓存不会让日志步失败")
+for payload in ("{bad json", "[]", "null"):
+    with io.open(probe, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+    out, stat = capture(probe)
+    check(stat["entries"] == 0, "坏输入安全降级: " + payload[:8])
+
+print("\nTOTAL pass=%d fail=%d" % (_pass, _fail))
+sys.exit(1 if _fail else 0)
