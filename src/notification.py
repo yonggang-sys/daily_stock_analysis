@@ -357,11 +357,11 @@ class NotificationService(
             self._context_channels.append("飞书会话")
 
         if not self._available_channels and not self._context_channels:
-            logger.warning("未配置有效的通知渠道，将不发送推送通知")
+            logger.warning("No valid notification channels configured; push notifications will not be sent")
         else:
             channel_names = [ChannelDetector.get_channel_name(ch) for ch in self._available_channels]
             channel_names.extend(self._context_channels)
-            logger.info(f"已配置 {len(channel_names)} 个通知渠道：{', '.join(channel_names)}")
+            logger.info(f"Configured {len(channel_names)} notification channel(s): {', '.join(channel_names)}")
 
     def _normalize_report_type(self, report_type: Any) -> ReportType:
         """Normalize string/enum input into ReportType."""
@@ -621,7 +621,7 @@ class NotificationService(
 
         route_config = get_notification_route_config(route_type)
         if route_config is None:
-            logger.warning("未知通知路由类型 %s，沿用全部已配置渠道", route_type)
+            logger.warning("Unknown notification route type %s, falling back to all configured channels", route_type)
             return target_channels
 
         configured_route_channels = getattr(self._config, route_config["config_attr"], []) or []
@@ -631,7 +631,7 @@ class NotificationService(
         valid_channels, invalid_channels = split_notification_route_channels(configured_route_channels)
         if invalid_channels:
             logger.warning(
-                "%s 包含未知通知渠道，将忽略: %s",
+                "%s contains unknown notification channels, ignoring: %s",
                 route_config["env_key"],
                 ", ".join(invalid_channels),
             )
@@ -677,11 +677,12 @@ class NotificationService(
 
     # ===== Context channel =====
     def _has_context_channel(self) -> bool:
-        """判断是否存在基于消息上下文的临时渠道（如钉钉会话、飞书会话）"""
+        """判断是否存在基于消息上下文的临时渠道（如钉钉会话、飞书会话、企微智能机器人会话）"""
         return (
             self._extract_dingtalk_session_webhook() is not None
             or self._extract_feishu_reply_info() is not None
             or self._extract_telegram_context_chat_id() is not None
+            or self._extract_wecom_aibot_context() is not None
         )
 
     def _source_platform(self) -> str:
@@ -714,6 +715,26 @@ class NotificationService(
     def should_broadcast_static_channels(self) -> bool:
         """Whether static notification channels should receive this dispatch."""
         return not self._has_context_channel()
+
+    def _extract_wecom_aibot_context(self) -> Optional[Dict[str, str]]:
+        """从来源消息中提取企微智能机器人会话标识（用于 aibot_send_msg 异步回复）。
+
+        会话键：群聊为回调帧携带的 chatid，单聊为 from.userid（官方协议：单聊
+        主动推送 chatid 即填用户 userid；非超管创建的机器人该值为密文，原样
+        透传——见 bot/platforms/wecom_aibot.py 的已知限制说明）。
+        """
+        if not isinstance(self._source_message, BotMessage):
+            return None
+        if self._source_platform() != "wecom":
+            return None
+        raw_data = getattr(self._source_message, "raw_data", {}) or {}
+        for candidate in (
+            getattr(self._source_message, "chat_id", ""),
+            raw_data.get("_wecom_chat_id") if isinstance(raw_data, dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return {"chat_id": candidate.strip()}
+        return None
 
     def _extract_dingtalk_session_webhook(self) -> Optional[str]:
         """从来源消息中提取钉钉会话 Webhook（用于 Stream 模式回复）"""
@@ -770,12 +791,12 @@ class NotificationService(
         if session_webhook:
             try:
                 if self._send_dingtalk_chunked(session_webhook, content, max_bytes=20000):
-                    logger.info("已通过钉钉会话（Stream）推送报告")
+                    logger.info("Report sent via DingTalk session (Stream)")
                     success = True
                 else:
-                    logger.error("钉钉会话（Stream）推送失败")
+                    logger.error("Failed to send via DingTalk session (Stream)")
             except Exception as e:
-                logger.error(f"钉钉会话（Stream）推送异常: {e}")
+                logger.error(f"DingTalk session (Stream) send exception: {e}")
 
         # 尝试飞书会话
         feishu_info = self._extract_feishu_reply_info()
@@ -783,26 +804,77 @@ class NotificationService(
             try:
                 sanitized_content = strip_hidden_markdown_metadata(content).strip()
                 if self._send_feishu_stream_reply(feishu_info["chat_id"], sanitized_content):
-                    logger.info("已通过飞书会话（Stream）推送报告")
+                    logger.info("Report sent via Feishu session (Stream)")
                     success = True
                 else:
-                    logger.error("飞书会话（Stream）推送失败")
+                    logger.error("Failed to send via Feishu session (Stream)")
             except Exception as e:
-                logger.error(f"飞书会话（Stream）推送异常: {e}")
+                logger.error(f"Feishu session (Stream) send exception: {e}")
 
         # 尝试 Telegram 会话上下文（按来源 chat_id 回执）
         telegram_chat_id = self._extract_telegram_context_chat_id()
         if telegram_chat_id:
             try:
                 if self.send_to_telegram(content, chat_id=telegram_chat_id):
-                    logger.info("已通过 Telegram 上下文会话推送报告")
+                    logger.info("Report sent via Telegram context session")
                     success = True
                 else:
-                    logger.error("Telegram 上下文会话推送失败")
+                    logger.error("Failed to send via Telegram context session")
             except Exception as e:
-                logger.error(f"Telegram 上下文会话推送异常: {e}")
+                logger.error(f"Telegram context session send exception: {e}")
+
+        # 尝试企微智能机器人会话上下文（aibot_send_msg 回来源会话）
+        wecom_context = self._extract_wecom_aibot_context()
+        if wecom_context:
+            try:
+                if self._send_wecom_aibot_reply(
+                    wecom_context["chat_id"], content
+                ):
+                    logger.info("Report sent via WeCom AI Bot session")
+                    success = True
+                else:
+                    logger.error("Failed to send via WeCom AI Bot session")
+            except Exception as e:
+                logger.error(f"WeCom AI Bot session send exception: {e}")
 
         return success
+
+    def _send_wecom_aibot_reply(self, chat_id: str, content: str) -> bool:
+        """通过企微智能机器人长连接（aibot_send_msg）发送消息到来源会话。
+
+        前置条件（官方协议）：目标用户/会话须先与机器人建过会话；长连接客户端
+        须在运行（WECOM_AIBOT_ENABLED=true 且 SDK 可用）。违反时由适配器回执
+        errcode 非零并记日志，此处按失败返回。
+        """
+        try:
+            from bot.platforms.wecom_aibot import (
+                WECOM_AIBOT_SDK_AVAILABLE,
+                get_wecom_aibot_client,
+            )
+            if not WECOM_AIBOT_SDK_AVAILABLE:
+                logger.warning("WeCom AI Bot SDK unavailable, cannot reply to source session")
+                return False
+
+            client = get_wecom_aibot_client()
+            if client is None:
+                logger.warning(
+                    "WeCom AI Bot client not ready (disabled or WECOM_AIBOT_BOT_ID/"
+                    "WECOM_AIBOT_SECRET not configured), cannot reply to source session"
+                )
+                return False
+
+            sanitized_content = strip_hidden_markdown_metadata(content).strip()
+            if not sanitized_content:
+                logger.warning("WeCom AI Bot reply content is empty, skipping")
+                return False
+
+            return client.send_to_chat(chat_id, sanitized_content)
+        except ImportError as e:
+            logger.error(f"Failed to import WeCom AI Bot module: {e}")
+            return False
+        except Exception as e:
+            logger.error(f"WeCom AI Bot session reply exception: {e}")
+            return False
 
     def _send_feishu_stream_reply(self, chat_id: str, content: str) -> bool:
         """
@@ -818,7 +890,7 @@ class NotificationService(
         try:
             from bot.platforms.feishu_stream import FeishuReplyClient, FEISHU_SDK_AVAILABLE
             if not FEISHU_SDK_AVAILABLE:
-                logger.warning("飞书 SDK 不可用，无法发送 Stream 回复")
+                logger.warning("Feishu SDK unavailable, cannot send Stream reply")
                 return False
 
             from src.config import get_config
@@ -828,7 +900,7 @@ class NotificationService(
             app_secret = getattr(config, 'feishu_app_secret', None)
 
             if not app_id or not app_secret:
-                logger.warning("飞书 APP_ID 或 APP_SECRET 未配置")
+                logger.warning("Feishu APP_ID or APP_SECRET not configured")
                 return False
 
             # 创建回复客户端
@@ -845,10 +917,10 @@ class NotificationService(
             return reply_client.send_to_chat(chat_id, content)
 
         except ImportError as e:
-            logger.error(f"导入飞书 Stream 模块失败: {e}")
+            logger.error(f"Failed to import Feishu Stream module: {e}")
             return False
         except Exception as e:
-            logger.error(f"飞书 Stream 回复异常: {e}")
+            logger.error(f"Feishu Stream reply exception: {e}")
             return False
 
     def _send_feishu_stream_chunked(
@@ -916,7 +988,7 @@ class NotificationService(
 
             if not reply_client.send_to_chat(chat_id, chunk):
                 success = False
-                logger.error(f"飞书 Stream 分块 {i+1}/{len(chunks)} 发送失败")
+                logger.error(f"Feishu Stream chunk {i+1}/{len(chunks)} send failed")
 
         return success
 
@@ -1275,6 +1347,16 @@ class NotificationService(
             signal_tag,
         )
 
+    @staticmethod
+    def _as_dict(value: Any) -> Dict[str, Any]:
+        """Return *value* if it is a dict, otherwise an empty dict."""
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _as_list(value: Any) -> List[Any]:
+        """Return *value* if it is a list, otherwise an empty list."""
+        return value if isinstance(value, list) else []
+
     def generate_dashboard_report(
         self,
         results: List[AnalysisResult],
@@ -1395,7 +1477,8 @@ class NotificationService(
                     ])
                     continue
                 signal_text, signal_emoji, signal_tag = self._get_signal_level(result)
-                dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
+                raw_dashboard = getattr(result, 'dashboard', None)
+                dashboard = raw_dashboard if isinstance(raw_dashboard, dict) else {}
 
                 # 股票名称（优先使用 dashboard 或 result 中的名称，转义 *ST 等特殊字符）
                 stock_name = self._get_display_name(result, report_language)
@@ -1405,7 +1488,8 @@ class NotificationService(
                     "",
                 ])
                 # ========== 舆情与基本面概览（放在最前面）==========
-                intel = dashboard.get('intelligence', {}) if dashboard else {}
+                intel = dashboard.get('intelligence') if isinstance(dashboard, dict) else None
+                intel = intel if isinstance(intel, dict) else {}
                 if intel:
                     report_lines.extend([
                         f"### 📰 {labels['info_heading']}",
@@ -1418,15 +1502,15 @@ class NotificationService(
                     if intel.get('earnings_outlook'):
                         report_lines.append(f"**📊 {labels['earnings_outlook_label']}**: {intel['earnings_outlook']}")
                     # 风险警报（醒目显示）
-                    risk_alerts = intel.get('risk_alerts', [])
-                    if risk_alerts:
+                    risk_alerts = intel.get('risk_alerts')
+                    if isinstance(risk_alerts, list) and risk_alerts:
                         report_lines.append("")
                         report_lines.append(f"**🚨 {labels['risk_alerts_label']}**:")
                         for alert in risk_alerts:
                             report_lines.append(f"- {alert}")
                     # 利好催化
-                    catalysts = intel.get('positive_catalysts', [])
-                    if catalysts:
+                    catalysts = intel.get('positive_catalysts')
+                    if isinstance(catalysts, list) and catalysts:
                         report_lines.append("")
                         report_lines.append(f"**✨ {labels['positive_catalysts_label']}**:")
                         for cat in catalysts:
@@ -1438,10 +1522,12 @@ class NotificationService(
                     report_lines.append("")
 
                 # ========== 核心结论 ==========
-                core = dashboard.get('core_conclusion', {}) if dashboard else {}
+                core = dashboard.get('core_conclusion') if isinstance(dashboard, dict) else None
+                core = core if isinstance(core, dict) else {}
                 one_sentence = core.get('one_sentence', result.analysis_summary)
                 time_sense = core.get('time_sensitivity', labels['default_time_sensitivity'])
-                pos_advice = core.get('position_advice', {})
+                pos_advice = core.get('position_advice')
+                pos_advice = pos_advice if isinstance(pos_advice, dict) else {}
 
                 report_lines.extend([
                     f"### 📌 {labels['core_conclusion_heading']}",
@@ -1466,12 +1552,17 @@ class NotificationService(
                 self._append_market_snapshot(report_lines, result)
 
                 # ========== 数据透视 ==========
-                data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
+                data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
+                data_persp = data_persp if isinstance(data_persp, dict) else {}
                 if data_persp:
-                    trend_data = data_persp.get('trend_status', {})
-                    price_data = data_persp.get('price_position', {})
-                    vol_data = data_persp.get('volume_analysis', {})
-                    chip_data = data_persp.get('chip_structure', {})
+                    trend_data = data_persp.get('trend_status')
+                    trend_data = trend_data if isinstance(trend_data, dict) else {}
+                    price_data = data_persp.get('price_position')
+                    price_data = price_data if isinstance(price_data, dict) else {}
+                    vol_data = data_persp.get('volume_analysis')
+                    vol_data = vol_data if isinstance(vol_data, dict) else {}
+                    chip_data = data_persp.get('chip_structure')
+                    chip_data = chip_data if isinstance(chip_data, dict) else {}
 
                     report_lines.extend([
                         f"### 📊 {labels['data_perspective_heading']}",
@@ -1538,14 +1629,16 @@ class NotificationService(
                 self._append_phase_decision_block(report_lines, dashboard, labels)
 
                 # ========== 作战计划 ==========
-                battle = dashboard.get('battle_plan', {}) if dashboard else {}
+                battle = dashboard.get('battle_plan') if isinstance(dashboard, dict) else None
+                battle = battle if isinstance(battle, dict) else {}
                 if battle:
                     report_lines.extend([
                         f"### 🎯 {labels['battle_plan_heading']}",
                         "",
                     ])
                     # 狙击点位
-                    sniper = battle.get('sniper_points', {})
+                    sniper = battle.get('sniper_points')
+                    sniper = sniper if isinstance(sniper, dict) else {}
                     if sniper:
                         report_lines.extend([
                             f"**📍 {labels['action_points_heading']}**",
@@ -1559,7 +1652,8 @@ class NotificationService(
                             "",
                         ])
                     # 仓位策略
-                    position = battle.get('position_strategy', {})
+                    position = battle.get('position_strategy')
+                    position = position if isinstance(position, dict) else {}
                     if position:
                         report_lines.extend([
                             f"**💰 {labels['suggested_position_label']}**: {position.get('suggested_position', 'N/A')}",
@@ -1568,8 +1662,8 @@ class NotificationService(
                             "",
                         ])
                     # 检查清单
-                    checklist = battle.get('action_checklist', []) if battle else []
-                    if checklist:
+                    checklist = battle.get('action_checklist') if battle else None
+                    if isinstance(checklist, list) and checklist:
                         report_lines.extend([
                             f"**✅ {labels['checklist_heading']}**",
                             "",
@@ -1750,10 +1844,10 @@ class NotificationService(
                     ])
                     continue
                 signal_text, signal_emoji, _ = self._get_signal_level(result)
-                dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
-                core = dashboard.get('core_conclusion', {}) if dashboard else {}
-                battle = dashboard.get('battle_plan', {}) if dashboard else {}
-                intel = dashboard.get('intelligence', {}) if dashboard else {}
+                dashboard = self._as_dict(getattr(result, 'dashboard', None))
+                core = self._as_dict(dashboard.get('core_conclusion'))
+                battle = self._as_dict(dashboard.get('battle_plan'))
+                intel = self._as_dict(dashboard.get('intelligence'))
 
                 # 股票名称
                 stock_name = self._get_display_name(result, report_language)
@@ -1763,7 +1857,8 @@ class NotificationService(
                 lines.append("")
 
                 # 核心决策（一句话）
-                one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
+                raw_one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
+                one_sentence = str(raw_one_sentence) if raw_one_sentence else ""
                 if one_sentence:
                     lines.append(f"📌 **{one_sentence[:80]}**")
                     lines.append("")
@@ -1787,7 +1882,7 @@ class NotificationService(
                     lines.append("")
 
                 # 风险警报（最重要，醒目显示）
-                risks = intel.get('risk_alerts', []) if intel else []
+                risks = self._as_list(intel.get('risk_alerts'))
                 if risks:
                     lines.append(f"🚨 **{labels['risk_alerts_label']}**:")
                     for risk in risks[:2]:  # 最多显示2条
@@ -1797,7 +1892,7 @@ class NotificationService(
                     lines.append("")
 
                 # 利好催化
-                catalysts = intel.get('positive_catalysts', []) if intel else []
+                catalysts = self._as_list(intel.get('positive_catalysts'))
                 if catalysts:
                     lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
                     for cat in catalysts[:2]:  # 最多显示2条
@@ -1807,7 +1902,7 @@ class NotificationService(
                     lines.append("")
 
                 # 狙击点位
-                sniper = battle.get('sniper_points', {}) if battle else {}
+                sniper = self._as_dict(battle.get('sniper_points'))
                 if sniper:
                     ideal_buy = str(sniper.get('ideal_buy', ''))
                     stop_loss = str(sniper.get('stop_loss', ''))
@@ -1824,7 +1919,7 @@ class NotificationService(
                         lines.append("")
 
                 # 持仓建议
-                pos_advice = core.get('position_advice', {}) if core else {}
+                pos_advice = self._as_dict(core.get('position_advice'))
                 if pos_advice:
                     no_pos = str(pos_advice.get('no_position', ''))
                     has_pos = str(pos_advice.get('has_position', ''))
@@ -1861,7 +1956,7 @@ class NotificationService(
                     lines.append("")
 
                 # 检查清单简化版
-                checklist = battle.get('action_checklist', []) if battle else []
+                checklist = self._as_list(battle.get('action_checklist'))
                 if checklist:
                     # 只显示不通过的项目
                     failed_checks = [str(c) for c in checklist if str(c).startswith('❌') or str(c).startswith('⚠️')]
@@ -1930,17 +2025,20 @@ class NotificationService(
 
             # 操作理由（截断）
             if hasattr(result, 'buy_reason') and result.buy_reason:
-                reason = result.buy_reason[:80] + "..." if len(result.buy_reason) > 80 else result.buy_reason
+                buy_reason_str = str(result.buy_reason)
+                reason = buy_reason_str[:80] + "..." if len(buy_reason_str) > 80 else buy_reason_str
                 lines.append(f"💡 {reason}")
 
             # 核心看点
             if hasattr(result, 'key_points') and result.key_points:
-                points = result.key_points[:60] + "..." if len(result.key_points) > 60 else result.key_points
+                key_points_str = str(result.key_points)
+                points = key_points_str[:60] + "..." if len(key_points_str) > 60 else key_points_str
                 lines.append(f"🎯 {points}")
 
             # 风险提示（截断）
             if hasattr(result, 'risk_warning') and result.risk_warning:
-                risk = result.risk_warning[:50] + "..." if len(result.risk_warning) > 50 else result.risk_warning
+                risk_warning_str = str(result.risk_warning)
+                risk = risk_warning_str[:50] + "..." if len(risk_warning_str) > 50 else risk_warning_str
                 lines.append(f"⚠️ {risk}")
 
             lines.append("")
@@ -2013,9 +2111,9 @@ class NotificationService(
                 continue
             signal_text, emoji, _ = self._get_signal_level(r)
             name = self._get_display_name(r, report_language)
-            dash = r.dashboard or {}
-            core = dash.get('core_conclusion', {}) or {}
-            one = (core.get('one_sentence') or r.analysis_summary or '')[:60]
+            dash = self._as_dict(getattr(r, 'dashboard', None))
+            core = self._as_dict(dash.get('core_conclusion'))
+            one = str(core.get('one_sentence') or r.analysis_summary or '')[:60]
             lines.append(
                 f"**{name}({r.code})** {emoji} "
                 f"{signal_text} | "
@@ -2049,10 +2147,10 @@ class NotificationService(
         report_language = self._get_report_language(result)
         labels = get_report_labels(report_language)
         signal_text, signal_emoji, _ = self._get_signal_level(result)
-        dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
-        core = dashboard.get('core_conclusion', {}) if dashboard else {}
-        battle = dashboard.get('battle_plan', {}) if dashboard else {}
-        intel = dashboard.get('intelligence', {}) if dashboard else {}
+        dashboard = self._as_dict(getattr(result, 'dashboard', None))
+        core = self._as_dict(dashboard.get('core_conclusion'))
+        battle = self._as_dict(dashboard.get('battle_plan'))
+        intel = self._as_dict(dashboard.get('intelligence'))
 
         # 股票名称（转义 *ST 等特殊字符）
         stock_name = self._get_display_name(result, report_language)
@@ -2071,7 +2169,8 @@ class NotificationService(
         self._append_market_snapshot(lines, result)
 
         # 核心决策（一句话）
-        one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
+        raw_one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
+        one_sentence = str(raw_one_sentence) if raw_one_sentence else ""
         if one_sentence:
             lines.extend([
                 f"### 📌 {labels['core_conclusion_heading']}",
@@ -2104,7 +2203,7 @@ class NotificationService(
                 lines.append(f"💭 **{labels['sentiment_summary_label']}**: {str(intel['sentiment_summary'])[:80]}")
 
             # 风险警报
-            risks = intel.get('risk_alerts', [])
+            risks = self._as_list(intel.get('risk_alerts'))
             if risks:
                 if not info_added:
                     lines.append(f"### 📰 {labels['info_heading']}")
@@ -2116,7 +2215,7 @@ class NotificationService(
                     lines.append(f"- {str(risk)[:60]}")
 
             # 利好催化
-            catalysts = intel.get('positive_catalysts', [])
+            catalysts = self._as_list(intel.get('positive_catalysts'))
             if catalysts:
                 lines.append("")
                 lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
@@ -2127,7 +2226,7 @@ class NotificationService(
             lines.append("")
 
         # 狙击点位
-        sniper = battle.get('sniper_points', {}) if battle else {}
+        sniper = self._as_dict(battle.get('sniper_points'))
         if sniper:
             lines.extend([
                 f"### 🎯 {labels['action_points_heading']}",
@@ -2142,7 +2241,7 @@ class NotificationService(
             lines.append("")
 
         # ========== 信号归因分析 ==========
-        signal_attr = dashboard.get('signal_attribution', {}) if dashboard else {}
+        signal_attr = self._as_dict(dashboard.get('signal_attribution'))
         if signal_attribution_has_content(signal_attr):
             lines.extend([
                 f"### 🎯 {labels.get('signal_attribution_heading', '信号归因分析')}",
@@ -2173,7 +2272,7 @@ class NotificationService(
             lines.append("")
 
         # 持仓建议
-        pos_advice = core.get('position_advice', {}) if core else {}
+        pos_advice = self._as_dict(core.get('position_advice'))
         if pos_advice:
             lines.extend([
                 f"### 💼 {labels['position_advice_heading']}",
@@ -2218,7 +2317,7 @@ class NotificationService(
 
     def _append_market_snapshot(self, lines: List[str], result: AnalysisResult) -> None:
         snapshot = getattr(result, 'market_snapshot', None)
-        if not snapshot:
+        if not isinstance(snapshot, dict) or not snapshot:
             return
 
         report_language = self._get_report_language(result)
@@ -2249,6 +2348,8 @@ class NotificationService(
         lines.append("")
 
     _CURRENCY_SUFFIX = {
+        "AUD": "澳元",
+        "NZD": "新西兰元",
         "USD": "美元",
         "HKD": "港元",
         "CNY": "元",
@@ -2646,7 +2747,7 @@ class NotificationService(
             return False
         if channel == NotificationChannel.WECHAT and len(image_bytes) > WECHAT_IMAGE_MAX_BYTES:
             logger.warning(
-                "企业微信图片超限 (%d bytes)，回退为 Markdown 文本发送",
+                "WeCom image size exceeds limit (%d bytes), falling back to Markdown text",
                 len(image_bytes),
             )
             return False
@@ -2720,7 +2821,7 @@ class NotificationService(
             return self.send_to_slack(content)
         if channel == NotificationChannel.ASTRBOT:
             return self.send_to_astrbot(sanitized_content)
-        logger.warning(f"不支持的通知渠道: {channel}")
+        logger.warning(f"Unsupported notification channel: {channel}")
         return False
 
     def send_with_results(
@@ -2761,14 +2862,14 @@ class NotificationService(
         context_success = self.send_to_context(content)
         if not self.should_broadcast_static_channels():
             if context_success:
-                logger.info("已通过上下文会话完成推送，跳过静态通知渠道")
+                logger.info("Sent via context session, skipping static notification channels")
                 return NotificationDispatchResult(
                     dispatched=True,
                     success=True,
                     status="sent",
                     channel_results=[ChannelAttemptResult(channel="__context__", success=True)],
                 )
-            logger.warning("交互式上下文推送失败，已跳过静态通知渠道")
+            logger.warning("Interactive context delivery failed; static notification channels skipped")
             return NotificationDispatchResult(
                 dispatched=True,
                 success=False,
@@ -2786,14 +2887,14 @@ class NotificationService(
 
         if not self._available_channels:
             if context_success:
-                logger.info("已通过消息上下文渠道完成推送（无其他通知渠道）")
+                logger.info("Sent via message context channel (no other notification channels configured)")
                 return NotificationDispatchResult(
                     dispatched=True,
                     success=True,
                     status="sent",
                     channel_results=[ChannelAttemptResult(channel="__context__", success=True)],
                 )
-            logger.warning("通知服务不可用，跳过推送")
+            logger.warning("Notification service unavailable, skipping")
             return NotificationDispatchResult(
                 dispatched=False,
                 success=False,
@@ -2804,14 +2905,17 @@ class NotificationService(
         target_channels = self.get_channels_for_route(route_type)
         if not target_channels:
             if context_success:
-                logger.info("已通过消息上下文渠道完成推送（路由后无其他通知渠道）")
+                logger.info("Sent via message context channel (no other channels after routing)")
                 return NotificationDispatchResult(
                     dispatched=True,
                     success=True,
                     status="sent",
                     channel_results=[ChannelAttemptResult(channel="__context__", success=True)],
                 )
-            logger.warning("通知路由 %s 未命中任何已配置渠道，跳过静态通知渠道", route_type)
+            logger.warning(
+                "Notification route %s matched no configured channels, skipping static notification channels",
+                route_type,
+            )
             return NotificationDispatchResult(
                 dispatched=False,
                 success=False,
@@ -2854,7 +2958,7 @@ class NotificationService(
                 structured_payload=structured_payload,
             )
             if image_bytes:
-                logger.info("Markdown 已转换为图片，将向 %s 发送图片",
+                logger.info("Markdown converted to image, sending image to %s",
                             [ch.value for ch in channels_needing_image])
             elif channels_needing_image:
                 try:
@@ -2867,12 +2971,13 @@ class NotificationService(
                     else "wkhtmltopdf (apt install wkhtmltopdf / brew install wkhtmltopdf)"
                 )
                 logger.warning(
-                    "Markdown 转图片失败，将回退为文本发送。请检查 MARKDOWN_TO_IMAGE_CHANNELS 配置并安装 %s",
+                    "Markdown-to-image conversion failed, falling back to text. "
+                    "Check MARKDOWN_TO_IMAGE_CHANNELS and install %s",
                     hint,
                 )
 
         channel_names = ', '.join(ChannelDetector.get_channel_name(ch) for ch in target_channels)
-        logger.info(f"正在向 {len(target_channels)} 个渠道发送通知：{channel_names}")
+        logger.info(f"Sending notification to {len(target_channels)} channel(s): {channel_names}")
 
         success_count = 0
         fail_count = 0
@@ -2907,7 +3012,7 @@ class NotificationService(
                 )
 
             except Exception as e:
-                logger.error(f"{channel_name} 发送失败: {e}")
+                logger.error(f"{channel_name} send failed: {e}")
                 fail_count += 1
                 channel_results.append(
                     ChannelAttemptResult(
@@ -2920,7 +3025,7 @@ class NotificationService(
                     )
                 )
 
-        logger.info(f"通知发送完成：成功 {success_count} 个，失败 {fail_count} 个")
+        logger.info(f"Notification dispatch completed: {success_count} succeeded, {fail_count} failed")
         if success_count > 0:
             self.record_noise_control(noise_decision)
         else:
@@ -3000,7 +3105,7 @@ class NotificationService(
         with open(filepath, 'w', encoding='utf-8') as f:
             f.write(content)
 
-        logger.info(f"日报已保存到: {filepath}")
+        logger.info(f"Daily report saved to: {filepath}")
         return str(filepath)
 
     def save_and_send_feishu_file(
@@ -3025,7 +3130,7 @@ class NotificationService(
             strip_hidden_markdown_metadata(content).strip(),
             filename=filename,
         )
-        logger.info("将上传文件到飞书: %s", filepath)
+        logger.info("Uploading file to Feishu: %s", filepath)
         return self.send_feishu_file(filepath)
 
 

@@ -18,13 +18,14 @@ from src.config import (
     resolve_llm_channel_api_keys,
     resolve_llm_channel_names,
     resolve_llm_channel_protocol,
+    parse_env_int,
 )
 from src.llm.hermes import is_reserved_hermes_name
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_POST_ANALYZERS = ["scorecard"]
-DEFAULT_LLM_MODEL = "gemini/gemini-3.6-flash"
+DEFAULT_LLM_MODEL = "gemini/gemini-4-hydrogen"
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
 _ENV_FILE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
@@ -258,14 +259,41 @@ class Config:
     snapshot_fallback_max_age_hours: float | None = None
 
     def has_llm_config(self) -> bool:
-        """Return whether any supported LiteLLM configuration is present."""
-        return any([
+        """Return whether any supported LLM configuration is present (including direct-env native providers)."""
+        if any([
             bool(self.llm_api_key),
             bool(self.llm_base_url and self.llm_model.startswith("ollama/")),
             bool(self.llm_config_path),
             bool(self.llm_channels),
             self.llm_model.startswith("ollama/"),
-        ])
+        ]):
+            return True
+        from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+        from src.llm.native_types import Unsupported as _ScreeningUnsupported
+
+        for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
+            cand = str(candidate or "").strip()
+            if not cand:
+                continue
+            if idx == 0:
+                cand_base = str(self.llm_base_url or "").strip()
+                cand_key = str(self.llm_api_key or "").strip()
+            else:
+                cand_base = _resolve_llm_base_url(cand, allow_generic_override=False)
+                cand_key = _resolve_llm_api_key(
+                    cand,
+                    allow_generic_override=False,
+                    base_url=cand_base,
+                )
+            res = resolve_deployment(
+                cand,
+                alias=cand,
+                api_key=(cand_key or None),
+                api_base=(cand_base or None),
+            )
+            if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
+                return True
+        return False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -284,10 +312,15 @@ class Config:
             or _parse_optional_path_env("INDUSTRY_PROVIDER_CACHE_DIR")
             or data_dir / "industry_provider_cache"
         )
+        llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True)
         return cls(
-            llm_api_key=_resolve_llm_api_key(llm_model),
+            llm_api_key=_resolve_llm_api_key(
+                llm_model,
+                allow_generic_override=True,
+                base_url=llm_base_url,
+            ),
             llm_model=llm_model,
-            llm_base_url=_resolve_llm_base_url(llm_model),
+            llm_base_url=llm_base_url,
             llm_config_path=_parse_optional_path_env("LITELLM_CONFIG"),
             llm_fallback_models=_parse_csv_env("LITELLM_FALLBACK_MODELS", []),
             llm_channels=channels,
@@ -295,33 +328,33 @@ class Config:
             llm_candidate_context_enabled=_parse_bool_env("LLM_CANDIDATE_CONTEXT_ENABLED", False),
             llm_candidate_context_max_candidates=max(
                 1,
-                int(os.getenv("LLM_CANDIDATE_CONTEXT_MAX_CANDIDATES", "8")),
+                _parse_int_env("LLM_CANDIDATE_CONTEXT_MAX_CANDIDATES", 8),
             ),
             llm_candidate_context_providers=_parse_csv_env(
                 "LLM_CANDIDATE_CONTEXT_PROVIDERS",
                 ["news", "fund_flow", "announcement", "quote"],
             ),
-            llm_candidate_context_news_limit=max(1, int(os.getenv("LLM_CANDIDATE_CONTEXT_NEWS_LIMIT", "3"))),
+            llm_candidate_context_news_limit=max(1, _parse_int_env("LLM_CANDIDATE_CONTEXT_NEWS_LIMIT", 3)),
             llm_candidate_context_announcement_limit=max(
                 1,
-                int(os.getenv("LLM_CANDIDATE_CONTEXT_ANNOUNCEMENT_LIMIT", "3")),
+                _parse_int_env("LLM_CANDIDATE_CONTEXT_ANNOUNCEMENT_LIMIT", 3),
             ),
             llm_candidate_context_cache_enabled=_parse_bool_env("LLM_CANDIDATE_CONTEXT_CACHE_ENABLED", True),
             llm_candidate_context_cache_ttl_hours=max(
                 0,
-                int(os.getenv("LLM_CANDIDATE_CONTEXT_CACHE_TTL_HOURS", "24")),
+                _parse_int_env("LLM_CANDIDATE_CONTEXT_CACHE_TTL_HOURS", 24),
             ),
             llm_temperature=_parse_float_env("LLM_TEMPERATURE", 0.2),
             llm_json_mode=_parse_bool_env("LLM_JSON_MODE", True),
             llm_silent=_parse_bool_env("LLM_SILENT", True),
             llm_rank_weight=_parse_float_env("LLM_RANK_WEIGHT", 0.40),
-            llm_candidate_multiplier=max(1, int(os.getenv("LLM_CANDIDATE_MULTIPLIER", "6"))),
-            llm_max_candidates=max(1, int(os.getenv("LLM_MAX_CANDIDATES", "30"))),
-            llm_max_retries=max(0, int(os.getenv("LLM_MAX_RETRIES", "1"))),
+            llm_candidate_multiplier=max(1, _parse_int_env("LLM_CANDIDATE_MULTIPLIER", 6)),
+            llm_max_candidates=max(1, _parse_int_env("LLM_MAX_CANDIDATES", 30)),
+            llm_max_retries=max(0, _parse_int_env("LLM_MAX_RETRIES", 1)),
             llm_min_coverage=_parse_float_env("LLM_MIN_COVERAGE", 0.60),
-            llm_context_max_chars=max(500, int(os.getenv("LLM_CONTEXT_MAX_CHARS", "4000"))),
+            llm_context_max_chars=max(500, _parse_int_env("LLM_CONTEXT_MAX_CHARS", 4000)),
             llm_timeout_sec=max(1.0, _parse_float_env("LLM_TIMEOUT_SEC", 60.0)),
-            llm_max_tokens=max(1, int(os.getenv("LLM_MAX_TOKENS", "2048"))),
+            llm_max_tokens=max(1, _parse_int_env("LLM_MAX_TOKENS", 2048)),
             snapshot_source_priority=_resolve_snapshot_source_priority(),
             fallback_snapshot_path=fallback_snapshot_path,
             snapshot_cache_ttl_seconds=max(
@@ -337,44 +370,40 @@ class Config:
                 for item in _parse_csv_env("INDUSTRY_MAP_FILES", [])
             ],
             industry_provider=os.getenv("INDUSTRY_PROVIDER", "none"),
-            industry_provider_max_boards=max(1, int(os.getenv("INDUSTRY_PROVIDER_MAX_BOARDS", "80"))),
+            industry_provider_max_boards=max(1, _parse_int_env("INDUSTRY_PROVIDER_MAX_BOARDS", 80)),
             industry_provider_cache_dir=industry_provider_cache_dir,
             industry_provider_cache_ttl_hours=max(
                 0,
-                int(
-                    os.getenv(
-                        "SCREENING_INDUSTRY_PROVIDER_CACHE_TTL_HOURS",
-                        os.getenv("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", "24"),
-                    )
+                _parse_int_env(
+                    "SCREENING_INDUSTRY_PROVIDER_CACHE_TTL_HOURS",
+                    _parse_int_env("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", 24),
                 ),
             ),
             dsa_api_url=os.getenv("DSA_API_URL", ""),
             dsa_report_type=os.getenv("DSA_REPORT_TYPE", "detailed"),
-            dsa_max_picks=max(1, int(os.getenv("DSA_MAX_PICKS", "3"))),
-            dsa_timeout_sec=float(os.getenv("DSA_TIMEOUT_SEC", "120")),
+            dsa_max_picks=max(1, _parse_int_env("DSA_MAX_PICKS", 3)),
+            dsa_timeout_sec=_parse_float_env("DSA_TIMEOUT_SEC", 120.0),
             dsa_force_refresh=_parse_bool_env("DSA_FORCE_REFRESH", False),
             dsa_notify=_parse_bool_env("DSA_NOTIFY", False),
             post_analyzers=_parse_csv_env("POST_ANALYZERS", DEFAULT_POST_ANALYZERS),
             post_analysis_max_picks=max(
                 1,
-                int(os.getenv("POST_ANALYSIS_MAX_PICKS", os.getenv("DSA_MAX_PICKS", "3"))),
+                _parse_int_env("POST_ANALYSIS_MAX_PICKS", _parse_int_env("DSA_MAX_PICKS", 3)),
             ),
             post_analyzer_url=os.getenv("POST_ANALYZER_URL", ""),
-            post_analyzer_timeout_sec=float(os.getenv("POST_ANALYZER_TIMEOUT_SEC", "120")),
+            post_analyzer_timeout_sec=_parse_float_env("POST_ANALYZER_TIMEOUT_SEC", 120.0),
             daily_enrich_enabled=_parse_bool_env("DAILY_ENRICH_ENABLED", False),
-            daily_enrich_max_candidates=max(1, int(os.getenv("DAILY_ENRICH_MAX_CANDIDATES", "100"))),
-            daily_lookback_days=max(30, int(os.getenv("DAILY_LOOKBACK_DAYS", "120"))),
+            daily_enrich_max_candidates=max(1, _parse_int_env("DAILY_ENRICH_MAX_CANDIDATES", 100)),
+            daily_lookback_days=max(30, _parse_int_env("DAILY_LOOKBACK_DAYS", 120)),
             daily_source=os.getenv("DAILY_SOURCE", "auto"),
-            daily_fetch_retries=max(0, int(os.getenv("DAILY_FETCH_RETRIES", "2"))),
-            daily_fetch_max_workers=max(1, int(os.getenv("DAILY_FETCH_MAX_WORKERS", "1"))),
+            daily_fetch_retries=max(0, _parse_int_env("DAILY_FETCH_RETRIES", 2)),
+            daily_fetch_max_workers=max(1, _parse_int_env("DAILY_FETCH_MAX_WORKERS", 1)),
             daily_history_cache_dir=daily_history_cache_dir,
             daily_history_cache_ttl_hours=max(
                 0,
-                int(
-                    os.getenv(
-                        "SCREENING_DAILY_HISTORY_CACHE_TTL_HOURS",
-                        os.getenv("DAILY_HISTORY_CACHE_TTL_HOURS", "24"),
-                    )
+                _parse_int_env(
+                    "SCREENING_DAILY_HISTORY_CACHE_TTL_HOURS",
+                    _parse_int_env("DAILY_HISTORY_CACHE_TTL_HOURS", 24),
                 ),
             ),
             risk_enabled=_parse_bool_env("RISK_ENABLED", True),
@@ -383,7 +412,7 @@ class Config:
             portfolio_diversity_enabled=_parse_bool_env("PORTFOLIO_DIVERSITY_ENABLED", True),
             portfolio_max_same_llm_sector=max(
                 1,
-                int(os.getenv("PORTFOLIO_MAX_SAME_LLM_SECTOR", "1")),
+                _parse_int_env("PORTFOLIO_MAX_SAME_LLM_SECTOR", 1),
             ),
             portfolio_concentration_penalty=_parse_float_env("PORTFOLIO_CONCENTRATION_PENALTY", 4.0),
             evaluation_cost_bps=_parse_float_env("EVALUATION_COST_BPS", 0.0),
@@ -392,10 +421,15 @@ class Config:
             evaluation_price_path_enabled=_parse_bool_env("EVALUATION_PRICE_PATH_ENABLED", False),
             evaluation_price_path_lookback_days=max(
                 30,
-                int(os.getenv("EVALUATION_PRICE_PATH_LOOKBACK_DAYS", "90")),
+                _parse_int_env("EVALUATION_PRICE_PATH_LOOKBACK_DAYS", 90),
             ),
             data_dir=data_dir,
         )
+
+
+def _parse_int_env(name: str, default: int) -> int:
+    """Blank -> default; non-integer -> warning + default (same as the main Config)."""
+    return parse_env_int(os.getenv(name), default, field_name=name)
 
 
 def _parse_float_env(name: str, default: float) -> float:
@@ -495,14 +529,14 @@ def _resolve_llm_model(channels: list[dict[str, object]]) -> str:
     if os.getenv("OLLAMA_API_BASE"):
         ollama_model = os.getenv("OLLAMA_MODEL", "").strip()
         return f"ollama/{ollama_model}" if ollama_model else DEFAULT_LLM_MODEL
-    if os.getenv("DEEPSEEK_API_KEY"):
-        return "deepseek/deepseek-v4-flash"
+    if _parse_csv_env("DEEPSEEK_API_KEYS", []) or (os.getenv("DEEPSEEK_API_KEY") or "").strip():
+        return "deepseek/deepseek-flash"
     if os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS"):
         return _normalize_litellm_model(os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL), "gemini")
     if os.getenv("OPENAI_API_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.1-sol"), "openai")
+        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
     if os.getenv("AIHUBMIX_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.1-sol"), "openai")
+        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
     return DEFAULT_LLM_MODEL
 
 
@@ -519,32 +553,87 @@ def _normalize_litellm_model(model: str, protocol: str = "openai") -> str:
     return f"openai/{model}"
 
 
-def _resolve_llm_api_key(model: str) -> str:
-    explicit = os.getenv("LLM_API_KEY", "").strip()
+def _resolve_screening_model_target(
+    model: str,
+    *,
+    base_url: str = "",
+) -> tuple[str, tuple[str, str, int] | None]:
+    """Return ``(effective_provider, target_origin)`` via the shared native resolver."""
+    from src.llm.native_resolve import resolve_deployment, url_origin
+    from src.llm.native_types import Unsupported
+
+    cand = str(model or "").strip()
+    if not cand:
+        return "", None
+    res = resolve_deployment(
+        cand,
+        alias=cand,
+        api_base=(str(base_url or "").strip() or None),
+    )
+    if isinstance(res, Unsupported):
+        return str(res.provider or "").strip().lower(), None
+    return str(res.provider or "").strip().lower(), url_origin(res.api_base)
+
+
+def _resolve_screening_provider(model: str, *, base_url: str = "") -> str:
+    """Return the effective screening provider without misclassifying opaque relay IDs like ``Qwen/Qwen3``."""
+    from src.config import get_explicit_llm_channel_model_provider
+
+    cand = str(model or "").strip()
+    if not cand:
+        return ""
+    explicit = get_explicit_llm_channel_model_provider(cand)
     if explicit:
         return explicit
-    if model.startswith("gemini/"):
+    if "/" in cand:
+        # Opaque org/model ID (e.g. Qwen/Qwen3, meta-llama/Llama-3.3-70B) for OpenAI-compatible relays.
+        return "openai"
+    provider, _origin = _resolve_screening_model_target(cand, base_url=base_url)
+    return provider or "openai"
+
+
+def _resolve_llm_api_key(
+    model: str,
+    *,
+    allow_generic_override: bool = True,
+    base_url: str = "",
+) -> str:
+    if allow_generic_override:
+        explicit = os.getenv("LLM_API_KEY", "").strip()
+        if explicit:
+            return explicit
+    provider = _resolve_screening_provider(model, base_url=base_url)
+    if provider == "gemini":
         keys = _parse_csv_env("GEMINI_API_KEYS", [])
-        return keys[0] if keys else os.getenv("GEMINI_API_KEY", "")
-    if model.startswith("deepseek/"):
-        return os.getenv("DEEPSEEK_API_KEY", "")
-    if model.startswith("anthropic/"):
-        return os.getenv("ANTHROPIC_API_KEY", "")
+        return keys[0] if keys else os.getenv("GEMINI_API_KEY", "").strip()
+    if provider == "deepseek":
+        keys = _parse_csv_env("DEEPSEEK_API_KEYS", [])
+        return keys[0] if keys else (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    if provider == "anthropic":
+        keys = _parse_csv_env("ANTHROPIC_API_KEYS", [])
+        return keys[0] if keys else os.getenv("ANTHROPIC_API_KEY", "").strip()
+    # Only bind OPENAI_API_KEY / AIHUBMIX_KEY when the model targets OpenAI or an opaque
+    # OpenAI-compatible relay ID (e.g. Qwen/Qwen3). Direct-env providers (including bare
+    # deepseek-*/claude-*/gemini-* and explicit huggingface/*, azure/*, cohere/*, vertex_ai/*)
+    # resolve their own origin-bound credentials inside the shared native resolver.
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_KEY", "")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_API_KEY", "")
-    return os.getenv("OPENAI_API_KEY", "")
+        return os.getenv("AIHUBMIX_KEY", "").strip()
+    openai_keys = _parse_csv_env("OPENAI_API_KEYS", [])
+    return openai_keys[0] if openai_keys else os.getenv("OPENAI_API_KEY", "").strip()
 
 
-def _resolve_llm_base_url(model: str) -> str:
-    explicit = os.getenv("LLM_BASE_URL", "").strip()
-    if explicit:
-        return explicit
-    if model.startswith("ollama/"):
-        return os.getenv("OLLAMA_API_BASE", "")
+def _resolve_llm_base_url(model: str, *, allow_generic_override: bool = True) -> str:
+    if allow_generic_override:
+        explicit = os.getenv("LLM_BASE_URL", "").strip()
+        if explicit:
+            return explicit
+    provider = _resolve_screening_provider(model)
+    if provider in {"ollama", "ollama_chat"}:
+        return os.getenv("OLLAMA_API_BASE", "").strip()
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_BASE_URL", "")
-    return os.getenv("OPENAI_BASE_URL", "")
+        return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1").strip()
+    return os.getenv("OPENAI_BASE_URL", "").strip()

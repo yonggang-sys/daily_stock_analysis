@@ -59,15 +59,15 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 |------------|------|:----:|
 | `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API key; supplies the default endpoint and model automatically | Recommended |
 | `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API key for affordable access to 100+ models, including Claude and GPT | Recommended |
-| `AIHUBMIX_KEY` | AIHubMix API key, one key for multiple model families and a 10% top-up discount for this project | Optional |
 | `GEMINI_API_KEY` | Get free key from [Google AI Studio](https://aistudio.google.com/) | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | Optional |
 | `OPENAI_API_KEY` | OpenAI-compatible API Key (supports DeepSeek, Qwen, etc.) | Optional |
 | `OPENAI_BASE_URL` | OpenAI-compatible API endpoint (e.g., `https://api.deepseek.com`) | Optional |
-| `OPENAI_MODEL` | Model name (e.g., `deepseek-v4-flash`) | Optional |
+| `OPENAI_MODEL` | Model name (e.g., `deepseek-flash`) | Optional |
+| `AIHUBMIX_KEY` | [AIHubMix](https://inferera.com/?aff=CfMq) API key (auto-sets Base URL) | Optional |
 | `ANSPIRE_API_KEYS` | [Anspire](https://open.anspire.cn/dsa?share_code=QFBC0FYC) API key (optional; shared by LLM and search; availability depends on account permissions) | Optional |
 
-> *Note: Configure at least one model key or channel. For Modelflare, set only `MODELFLARE_KEY`, with an optional `LITELLM_MODEL` override (single-channel default: `openai/gpt-6.1-sol`); the endpoint defaults to `https://modelflare.dev/v1`; see the complete [LLM Config Guide example](LLM_CONFIG_GUIDE_EN.md#example-modelflare). Available models depend on your account. Startup validation reports a clear error when no usable AI model key or model channel is configured.
+> *Note: Configure at least one model key or channel. For Modelflare, set only `MODELFLARE_KEY`, with an optional `LITELLM_MODEL` override (single-channel default: `openai/gpt-6.1-sol`); the endpoint defaults to `https://modelflare.dev/v1`; see the [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) and [Provider Guide](llm-providers.md). Available models depend on your account. Startup validation reports a clear error when no usable AI model key or model channel is configured.
 
 #### Notification Channels (Multiple can be configured, all will receive notifications)
 
@@ -117,7 +117,7 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 |------------|------|:----:|
 | `SINGLE_STOCK_NOTIFY` | Single stock push mode: set to `true` to push immediately after each stock analysis | Optional |
 | `REPORT_TYPE` | Report type: `simple` (concise), `full` (complete), `brief` (3-5 sentences), Docker recommended: `full` | Optional |
-| `REPORT_LANGUAGE` | Default output language for reports and Agent Chat: `zh` (default Chinese) / `en` (English) / `ko` (Korean); also updates prompt instructions, templates, notification fallbacks, fixed copy in the Web report view, and Ask Stock replies that omit `context.report_language`. `ko` reuses the English structural scaffolding and constrains the model to Korean output via an output-language directive; notifications render localized labels by report language. The bundled `00-daily-analysis.yml` already maps this variable, so setting it in Actions Secrets/Variables works out of the box | Optional |
+| `REPORT_LANGUAGE` | Default output language for reports and Agent Chat: `zh` (default Chinese) / `en` (English) / `ko` (Korean); also updates prompt instructions, templates, notification fallbacks, multi-agent dashboard fallback/risk/degraded notices, persisted Agent Chat failure notes, fixed copy in the Web report view, and Ask Stock replies that omit `context.report_language`. `ko` reuses English structural scaffolding alongside Korean output-language directives (while built-in/custom skill instructions under `strategies/*.yaml` or `SKILL.md` are injected verbatim in their authored language as runtime data); notifications render localized labels by report language. The bundled `00-daily-analysis.yml` already maps this variable, so setting it in Actions Secrets/Variables works out of the box | Optional |
 | `REPORT_SHOW_LLM_MODEL` | Whether notification report footers show the LLM model used for analysis. Defaults to `true`; set to `false` to hide runtime model metadata. This switch only affects presentation and does not change provider/model/Base URL, LiteLLM routing, or runtime model save/migration/cleanup behavior. | Optional |
 | `REPORT_TEMPLATES_DIR` | Jinja2 template directory (relative to project root, default `templates`) | Optional |
 | `REPORT_RENDERER_ENABLED` | Enable Jinja2 template rendering (default `false`, zero regression) | Optional |
@@ -182,10 +182,10 @@ MiaoXiang capital flow uses explicit main net-inflow amount metrics only; closin
 
 To get started quickly, you need at minimum:
 
-1. **AI Model**: Follow the [Modelflare Channels example](LLM_CONFIG_GUIDE_EN.md#example-modelflare), or use `AIHUBMIX_KEY` (one key for multiple model families), `GEMINI_API_KEY`, or `OPENAI_API_KEY`
+1. **AI Model**: Follow the [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) (`MODELFLARE_KEY` / `LLM_CHANNELS`), or use `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `AIHUBMIX_KEY`
 2. **Notification Channel**: At least one, e.g., `WECHAT_WEBHOOK_URL` or `EMAIL_SENDER` + `EMAIL_PASSWORD`
 3. **Stock List**: `STOCK_LIST` (required)
-4. **Search API**: `SERPAPI_API_KEYS` or `TAVILY_API_KEYS`; `ANSPIRE_API_KEYS` remains optional
+4. **Search API**: `SERPAPI_API_KEYS`, `TAVILY_API_KEYS`, or `ANSPIRE_API_KEYS`
 
 > Configure these 4 items and you're ready to go!
 
@@ -233,7 +233,7 @@ Default schedule: Every weekday at **18:00 (Beijing Time)** automatic execution.
 | `AGENT_SEARCH_TOOL_TIMEOUT_S` | Default timeout (seconds) for Agent `search`-category tools; `0` disables and falls back to the global budget | `0` | No |
 | `AGENT_ANALYSIS_TOOL_TIMEOUT_S` | Default timeout (seconds) for Agent `analysis`-category tools; `0` disables and falls back to the global budget | `0` | No |
 | `AGENT_ACTION_TOOL_TIMEOUT_S` | Default timeout (seconds) for Agent `action`-category tools; `0` disables and falls back to the global budget | `0` | No |
-| `LITELLM_MODEL` | Primary model, format `provider/model` (e.g. `gemini/gemini-3.6-flash`), recommended | - | No |
+| `LITELLM_MODEL` | Primary model, format `provider/model` (e.g. `gemini/gemini-4-hydrogen`), recommended | - | No |
 | `AGENT_LITELLM_MODEL` | Optional primary model for **Default model** ask-stock; empty inherits the primary model and bare names become `openai/<model>`; Codex does not use this setting | - | No |
 | `AGENT_CONTEXT_COMPRESSION_ENABLED` | LLM compression for visible **Default model** ask-stock history; Codex uses the 20 most recent visible messages and retains this setting | `false` | No |
 | `AGENT_CONTEXT_COMPRESSION_PROFILE` | Default model ask-stock compression profile: `cost`, `balanced`, or `long_context_raw_first` | `balanced` | No |
@@ -253,15 +253,16 @@ Default schedule: Every weekday at **18:00 (Beijing Time)** automatic execution.
 | `LITELLM_CONFIG` | Advanced model routing YAML path (expert use) | - | No |
 | `LLM_USAGE_HMAC_SECRET` | Secret for LLM usage telemetry message HMACs; leave empty to use a generated local data-dir secret file | - | No |
 | `LLM_USAGE_HMAC_KEY_VERSION` | Version label for the LLM usage HMAC key; update it when rotating the secret | `local-v1` | No |
-| `AIHUBMIX_KEY` | AIHubMix API key, one key for multiple model families | - | Optional |
 | `GEMINI_API_KEY` | Google Gemini API Key | - | Optional |
-| `GEMINI_MODEL` | Primary model name (legacy, `LITELLM_MODEL` preferred) | `gemini-3.6-flash` | No |
+| `GEMINI_MODEL` | Primary model name (legacy, `LITELLM_MODEL` preferred) | `gemini-4-hydrogen` | No |
 | `GEMINI_MODEL_FALLBACK` | Fallback model (legacy) | `gemini-3.5-flash-lite` | No |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | - | Optional |
+| `ANTHROPIC_MODEL` | Claude model name | `claude-sonnet-5-5` | Optional |
 | `OPENAI_API_KEY` | OpenAI-compatible API Key | - | Optional |
 | `OPENAI_BASE_URL` | OpenAI-compatible API endpoint | - | Optional |
 | `OLLAMA_API_BASE` | Ollama local service address (e.g. `http://localhost:11434`), see [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) | - | Optional |
-| `OPENAI_MODEL` | OpenAI model name (legacy) | `gpt-6.1-sol` | Optional |
+| `OPENAI_MODEL` | OpenAI model name (legacy) | `gpt-6.2-sol` | Optional |
+| `AIHUBMIX_KEY` | [AIHubMix](https://inferera.com/?aff=CfMq) API key (auto-sets `https://aihubmix.com/v1`) | - | Optional |
 | `ANSPIRE_API_KEYS` | [Anspire](https://open.anspire.cn/dsa?share_code=QFBC0FYC) API key (optional; shared by LLM and search; availability depends on account permissions) | - | Optional |
 
 > GitHub Actions note: the bundled `00-daily-analysis.yml` explicitly uses `litellm` when `GENERATION_FALLBACK_BACKEND` is not configured, so an unset Secret/Variable is not exported as an empty value that disables backend fallback. To disable backend fallback in Actions, set the fallback to the primary backend and let the resolver treat it as self no-op.
@@ -361,6 +362,15 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 
 > Behavior note: Search and social sentiment are optional enhancement services. If either service fails to initialize, the system logs a warning and degrades gracefully by skipping that stage without blocking the core analysis flow.
 
+### IBKR Portfolio Import Configuration
+
+| Variable | Description | Default | Required |
+|--------|------|--------|:----:|
+| `IBKR_FLEX_TOKEN` | IBKR Flex Web Service token (Client Portal → Performance & Reports → Flex Queries → Flex Web Service Configuration). Treat it as a secret and do not commit it; IBKR lets you set an expiry and an IP allowlist. | empty | Required for `--portfolio ibkr` |
+| `IBKR_FLEX_QUERY_ID` | Numeric ID of an Activity Flex Query that includes the Open Positions section. | empty | Required for `--portfolio ibkr` |
+
+A Flex Web Service token can only download pre-configured Flex reports; it cannot place, modify, or cancel orders. This integration only calls the read-only `SendRequest` / `GetStatement` endpoints.
+
 ### Futu Portfolio Import Configuration
 
 | Variable | Description | Default | Required |
@@ -387,6 +397,7 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `FUTU_OPEND_HOST` | Futu OpenD address; use an IPv4 address or an IPv4-resolvable hostname. Leave empty to disable Futu market data. | empty | Optional |
 | `FUTU_OPEND_PORT` | Futu OpenD TCP port, from `1` to `65535`. | `11111` | Optional |
 | `FUTU_HK_REALTIME_SOURCE_PRIORITY` | HK realtime source order: `futu`, `longbridge`, `akshare`, or `yfinance`, comma-separated. Failed sources fall back automatically. | `futu,longbridge,akshare,yfinance` | Optional |
+| `FUTU_PRIORITY` | Numeric priority for Futu data source (lower tries earlier; default `2`). US daily K-lines and US realtime quotes share the same numeric priority ordering against other `*_PRIORITY` values (default `2` shares the Finnhub tier and runs after Finnhub); when Longbridge is preferred (`LONGBRIDGE_*`), Longbridge remains pinned first for US quotes and Futu runs after it. Raising this value (e.g. `99`) demotes Futu to the end of both US daily and realtime chains. HK realtime is still governed by `FUTU_HK_REALTIME_SOURCE_PRIORITY` and A-share realtime by `REALTIME_SOURCE_PRIORITY` (unaffected by this value). When OpenD is configured it covers HK, SH/SZ A-shares, and US; when unconfigured Futu is skipped with unchanged legacy routing. | `2` | Optional |
 | `ENABLE_REALTIME_QUOTE` | Enable real-time quotes (if disabled, uses historical closing prices for analysis) | `true` | Optional |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | Intraday real-time technicals: Calculate MA5/MA10/MA20 and bull trends using real-time prices when enabled (Issue #234); uses yesterday's close if disabled. | `true` | Optional |
 | `ENABLE_CHIP_DISTRIBUTION` | Enable chip distribution analysis (this API is unstable, recommended to disable for cloud deployment). GitHub Actions users must set `ENABLE_CHIP_DISTRIBUTION=true` in Repository Variables to enable; disabled by default in workflows. | `true` | Optional |
@@ -425,12 +436,27 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 > - `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=8.0` indicates the target budget for the newly added fundamental stage, not a strict hard SLA; Windows, Docker, or rate-limited free data sources can raise it to `12-15s`.
 > - For a hard SLA, please upgrade to isolated child process execution in future versions to forcefully terminate timeout tasks.
 
+#### Market Review Structured Fields (Issue #1584)
+
+While keeping the existing Markdown report and history records fully compatible, the market review now carries the following optional structured fields (legacy consumers ignore unknown keys; when a field is absent, Web/history/push rendering is byte-identical to the previous behavior):
+
+- `summary`: market temperature (0-100; falls back to the market-light score when the LLM omits it), market status (weak pullback / choppy divergence / broad strength / index-strong-stock-weak, etc.), position advice (e.g. 0-30%), and a one-line core conclusion naming the structure (broad rally / broad selloff / heavyweight support / growth selloff / risk-appetite pullback).
+- `indices[].comment`: a one-line index comment. US reviews can flag heavyweight-driven moves; CN reviews can flag heavyweight support / growth selloff / small-cap broadening. There is deliberately no MA-status field: index quotes carry no historical closes or moving-average values, so a model-provided standing would be unverifiable (it will be added only once real moving-average input exists). The prompt lists the internal code after each index and asks the appendix to echo it verbatim; the consumer tolerates common quote-symbol aliases (`^N225`, `000001.SH`, `^GSPC`, ...) and falls back to the index name, attaching nothing when the match is ambiguous.
+- `breadth.divergence_diagnosis`: breadth/divergence diagnosis combining advancers/decliners, limit up/down counts, turnover and index structure; when the LLM omits it, a deterministic fallback is assembled from the divergence between index moves and the advancers ratio (only when breadth data is available). When index quotes are entirely unavailable, the fallback reports only the advancers/decliners reading and states explicitly that it is based on advancers/decliners alone with no index comparison; it never claims that breadth matches the index.
+- `style_rotation`: style-switch signal (`signal`, e.g. growth -> defensives) and note (`comment`).
+- `catalysts[]`: news catalysts classified by `direction` (bullish/bearish/neutral; Chinese inputs are normalized), `scope`, `persistence` (one-off / short-term / mid-term), and `digested` (whether the market has priced it in); items without a `title` are dropped, at most 8 kept.
+- `next_day_plan`: next-day watchlist (`watchlist`), position adjustment advice (`position_advice`), and the invalidation trigger (`invalidation`).
+- `cross_market_note` (optional P3): cross-market reference from US/JP/KR sessions; introduces no new external data-source dependency.
+
+Implementation: the review prompt asks the LLM to append one ```json structured appendix at the very end of the report; the backend extracts it, strips it from the Markdown, and merges the validated fields into the payload. Parse failures or missing fields degrade per-field to null/omission and never interrupt report generation; text fields drop unpaired UTF-16 surrogate code points so a single stray character cannot fail the history snapshot write; no new environment configuration keys are introduced. The Web market-review view renders these fields optionally (identical to the legacy rendering when absent).
+
 ### Other Configuration
 
 | Variable | Description | Default |
 |--------|------|--------|
 | `STOCK_LIST` | Watchlist codes (comma-separated) | - |
 | `MAX_WORKERS` | Concurrent threads | `3` |
+| `PER_STOCK_TIMEOUT_SECONDS` | Per-stock deadline for batch analysis, in seconds. At that deadline the analysis is cancelled and later results are discarded. The slot becomes available after the associated workers exit. Set to `0` to disable the limit. | `300` |
 | `GUARD_ENABLED` | Enable the optional [fastapi-guard](https://github.com/Guard-Core/fastapi-guard) security middleware: per-IP rate limiting, IP allow/block list, path/query/header screening (every detection category except `ssrf`, because browsers send the page address as `Referer` and guard-core 4.4.0 flags localhost and LAN addresses in it) and automatic scanner bans. It complements (does not replace) the login failure limiter. State is in process memory, no Redis needed; restart after changing. CORS stays with the existing CORS middleware, which wraps the guard, so 429/403 responses carry CORS headers. Needs the `fastapi-guard` package (listed in `requirements.txt`; enabling without it fails at startup with a clear error) | `false` |
 | `GUARD_RATE_LIMIT` / `GUARD_RATE_LIMIT_WINDOW` | Max requests per IP per window (seconds); static assets and health checks count, and a cold WebUI page load is 14 to 34 requests | `300` / `60` |
 | `GUARD_WHITELIST` / `GUARD_BLACKLIST` | IP allow/block list (comma separated, CIDR ok). When the allowlist is set, every other IP gets 403; listed IPs are exempt from the rate limit | empty |
@@ -439,7 +465,7 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `GUARD_PASSIVE_MODE` | Log only, never block; useful for a trial run | `false` |
 | `MARKET_REVIEW_ENABLED` | Enable market review | `true` |
 | `DAILY_MARKET_CONTEXT_ENABLED` | Inject the daily market context into stock-analysis prompts and soften aggressive buy advice in high-risk/risk-off markets; enabled by default, and market review can still run when this is set to `false` | `true` |
-| `MARKET_REVIEW_REGION` | Market review region: cn (A-shares), hk (HK stocks), us (US stocks), jp (JP stocks), kr (KR stocks), tw (Taiwan), both (all six markets) | `cn` |
+| `MARKET_REVIEW_REGION` | Market review region: cn (A-shares), hk (HK stocks), us (US stocks), jp (JP stocks), kr (KR stocks), tw (Taiwan), au (Australia ASX, `.AX`; see [ASX support](asx_support.md)), both (all seven markets `cn,hk,us,jp,kr,tw,au`); comma-separated subsets such as `cn,tw` are supported | `cn` |
 | `MARKET_REVIEW_COLOR_SCHEME` | Index change color style in market reviews: `green_up` = green gains/red losses (default), `red_up` = red gains/green losses | `green_up` |
 | `SCHEDULE_ENABLED` | Enable scheduled tasks | `false` |
 | `SCHEDULE_TIME` | Scheduled execution time | `18:00` |
@@ -447,10 +473,20 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS` | Hard timeout in seconds for each Web/API runtime scheduler analysis (minimum 60); the isolated analysis process is terminated on timeout so later runs can continue | `2700` |
 | `DSA_TIMEOUT_PARTIAL_NOTIFY` | **Default on (behavior change):** after a hard timeout, send a partial notification for analyses already saved to history; previously timeout sent no per-stock push. When `false`, structured `last_error` is still recorded but no push is sent | `true` |
 | `SCHEDULE_RUN_IMMEDIATELY` | Run once immediately when scheduler mode starts; when unset it keeps following the legacy `RUN_IMMEDIATELY` runtime override | `true` |
-| `SCHEDULE_STARTUP_DEDUP` | Skip the scheduler-mode startup-immediate run when a successful full analysis that covers the current expected stock list is already recorded for today (date + scope=full + coverage subset check; marker lives next to `DATABASE_PATH`, default `data/analysis_run_state.json`). Daily scheduled jobs and manual/API/GitHub Actions triggers are never deduped; a missing or corrupt marker, an unknown schema, an incomplete coverage, or a legacy v1 marker always lets the run through once (fail-open, which also upgrades v1 markers). The stock-list fingerprint is observability only and never gates the decision. Market-review completeness is recorded for observability only and never gates the decision | `true` |
+| `SCHEDULE_STARTUP_DEDUP` | Skip the scheduler-mode startup-immediate run when a successful full analysis that covers the current expected stock list is already recorded for today (date + scope=full + coverage subset check; marker lives next to `DATABASE_PATH`, default `data/analysis_run_state.json`). Daily scheduled jobs and manual/API/GitHub Actions triggers are never deduped; a missing or corrupt marker, an unknown schema, an incomplete coverage, or a legacy v1 marker always lets the run through once (fail-open, which also upgrades v1 markers). The stock-list fingerprint is observability only and never gates the decision. Market-review completeness is recorded for observability only and never gates the decision, but when this startup would run a market review that today's recorded run did not perform (e.g. `--no-market-review`, or its region was closed and dropped by the trading-day filter) or whose recorded review region does not cover this startup's region, the run goes through (a marker without a recorded region also lets it through) | `true` |
 | `RUN_IMMEDIATELY` | Run once immediately for non-scheduler startup; also acts as the legacy fallback when `SCHEDULE_RUN_IMMEDIATELY` is unset | `true` |
 | `LOG_DIR` | Log directory | `./logs` |
 | `SAVE_CONTEXT_SNAPSHOT` | Persist analysis-history `context_snapshot`. When false, new history records do not save enhanced_context, market_phase_summary, AnalysisContextPack overview, or diagnostic snapshots, but current-run prompt summaries remain enabled | `true` |
+
+`PER_STOCK_TIMEOUT_SECONDS` applies to batch runs from the CLI, daily GitHub Actions, scheduled analysis, and Bot batch commands. Interactive Web and Desktop requests run individual analyses through the API task queue.
+
+Within the same process, a stock analysis that reaches its per-stock time limit holds its slot until its worker and any in-flight calls exit. Later batches share that capacity. Prefetching uses the same time limit and is skipped when all slots are busy. Other running stocks can finish within their own time limits. If all remaining stocks are queued, the batch skips them after waiting one per-stock timeout for a free slot. Cancellation cleans up local generation processes and is checked again after in-flight requests return. Setting `0` disables batch timeout isolation. Revert the corresponding code to undo changes to price checks, news handling, and risk summaries.
+
+If an Agent tool, efinance request, or fundamentals call times out first and the stock analysis still finishes on time, its slot is available for reuse immediately. In-flight requests may continue until the service responds or the network request times out. Report history and news writes check for cancellation again after acquiring the database write lock and before committing.
+
+When timeout isolation is enabled, the LiteLLM request timeout is capped by the remaining per-stock budget, and [Router retries within the same model group](https://docs.litellm.ai/docs/routing) remain enabled. Model fallback and parameter retries check the deadline before sending a request. SDK retries can outlast the stock deadline, and the batch executor discards late results.
+
+The GitHub Actions daily analysis workflow reads the Variable first and then the Secret of the same name. Either source accepts `0` to disable isolation.
 
 > Timeout partial-delivery ops: a notification-channel exception is logged (`Partial timeout notification failed`) and skipped; it is not re-raised and cannot keep `status().running` true (notify runs on a daemon thread after the analysis lock is released). Storage import / collect failures also fail open: `status().last_error` may stay at the baseline `timed out after Ns` string, or be enriched to `completed=0`, which is indistinguishable from “nothing was saved”. Grep `Failed to collect completed analyses after timeout`, `Timeout partial delivery failed open`, and `Partial timeout notification failed`. After the first release, watch notification volume; set `DSA_TIMEOUT_PARTIAL_NOTIFY=false` to disable pushes.
 
@@ -467,10 +503,10 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 > - TickFlow currently returns `change_pct` / `amplitude` / `turnover_rate` as ratio values; this integration normalizes them to the project's percent convention so they match AkShare / Tushare / efinance semantics.
 > - In scheduler mode, if runtime env explicitly sets `RUN_IMMEDIATELY` but does not set `SCHEDULE_RUN_IMMEDIATELY`, the scheduler keeps inheriting the legacy runtime override instead of being pulled back to a persisted `.env` alias value.
 
-> Compatibility note (Issue #1815): `MARKET_REVIEW_REGION=cn|hk|us|jp|kr|tw|both` only expands the market set used by market review; `jp`/`kr`/`tw` are for recap scope and do not enable Market Light alerts for these markets. Taiwan recaps reuse the existing TAIEX/TPEx index provider and news search; missing indices are disclosed in reports and share images. Images retain limitations from every Data Limits section, including historical and combined-market reports. Taiwan recaps do not provide market breadth, institutional flows, aggregate turnover, or sector rankings. `both` now includes Taiwan, increasing requests and latency; use `cn,hk,us,jp,kr` to retain the previous five markets. Existing saved settings are not rewritten, and the default remains `cn`.
+> Compatibility note (Issue #1815): `MARKET_REVIEW_REGION=cn|hk|us|jp|kr|tw|both` only expands the market set used by market review; `jp`/`kr`/`tw` are for recap scope and do not enable Market Light alerts for these markets. Taiwan recaps reuse the existing TAIEX/TPEx index provider and news search; missing indices are disclosed in reports and share images. Images retain limitations from every Data Limits section, including historical and combined-market reports. Taiwan recaps do not provide market breadth, institutional flows, aggregate turnover, or sector rankings. `both` now includes Taiwan, increasing requests and latency; use `cn,hk,us,jp,kr` to retain the previous five markets. Existing saved settings are not rewritten, and the default remains `cn`. The later `au` region (Australia ASX, `.AX`) likewise only expands market review and does not enable Market Light alerts; `both` now covers seven markets `cn,hk,us,jp,kr,tw,au`, and `cn,hk,us,jp,kr,tw` keeps the previous six. See [ASX support](asx_support.md).
 > - Changes in `src/config.py`, `src/core/config_registry.py`, and `src/services/system_config_service.py` are configuration-contract updates only, and do not alter runtime provider/model/base URL routing semantics or trigger provider migration/cleanup logic.
 > - Affected config keys are `MARKET_REVIEW_REGION` and `MARKET_REVIEW_COLOR_SCHEME`; existing model/runtime keys (`LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `VISION_MODEL`, `OPENAI_BASE_URL`, etc.) remain unchanged under the existing atomic upsert semantics and are not silently cleared when this scope is changed.
-> - Verifiable evidence summary: official provider / Base URL / model-name sources remain the [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md#official-references-for-provider-presets--base-urls--model-naming), and the locked runtime dependency window remains `litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0` in `requirements.txt`; this scope adds no migration script or cleanup branch, and save/import still writes only submitted keys. `tests/test_system_config_service.py::SystemConfigServiceTestCase::test_update_market_review_region_does_not_trigger_runtime_model_cleanup` covers saving `MARKET_REVIEW_REGION` without clearing or rewriting existing `LITELLM_CONFIG`, `LLM_CHANNELS`, `LLM_OPENAI_*`, `LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `VISION_MODEL`, `OPENAI_*`, and related runtime settings.
+> - Verifiable evidence summary: provider / Base URL / model-name references live in the [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) and [Native HTTPX Transport](llm-native-transport.md); this scope adds no migration script or cleanup branch, and save/import still writes only submitted keys. `tests/test_system_config_service.py::SystemConfigServiceTestCase::test_update_market_review_region_does_not_trigger_runtime_model_cleanup` covers saving `MARKET_REVIEW_REGION` without clearing or rewriting existing `LITELLM_CONFIG`, `LLM_CHANNELS`, `LLM_OPENAI_*`, `LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `VISION_MODEL`, `OPENAI_*`, and related runtime settings.
 > - Rollback is a restore-and-recover path: apply pre-PR `.env` / config backup for the above keys, restore `MARKET_REVIEW_REGION`, and restart the runtime; or revert this PR directly.
 > - CN market review reports now use a post-market workstation layout with market signal, index detail, sector Top tables, news catalysts, next-session plan, and risk sections. The market signal uses a plain-text score such as `66/100 (constructive, risk-on)` instead of block bars so it renders consistently across terminals and notification clients. News catalysts list only headline, source, and link instead of search snippets to reduce mixed-language noise. Missing data sources degrade by omitting or simplifying only the affected block.
 > - Per-stock analysis, realtime quote priority, and sector rankings fallback remain unchanged.
@@ -685,6 +721,7 @@ python main.py --etf-rotation         # ETF rotation signal + rule backtest (no 
 python main.py --no-market-review     # Stock analysis only
 python main.py --stocks 600519,300750 # Specify stocks
 python main.py --portfolio futu       # Use real Futu LONG stock holdings (overrides --stocks/STOCK_LIST)
+python main.py --portfolio ibkr       # Use real IBKR LONG stock holdings from a Flex Query (overrides --stocks/STOCK_LIST)
 python main.py --dry-run              # Fetch data only, no AI analysis
 python main.py --no-notify            # Don't send notifications
 python main.py --schedule             # Scheduled task mode
@@ -709,7 +746,7 @@ python main.py --stocks sh000016 --dry-run
 
 Index targets are handled with `market=cn` throughout the Pipeline for market phase, daily-bar target date, resume/checkpoint date, history window, and `DecisionSignal`. Stock-only modules (chip distribution, fundamentals, board membership, capital flow, LHB, corporate events) are centrally skipped. An unregistered `.CSI` input (e.g. `930956.CSI`) is rejected before any market-data provider request: the CLI `--stocks` entry and the Actions daily workflow reject the whole batch for the run (no target in the batch runs), while Web/API rejects only that target in an async batch (it enters `rejected`) or returns 4xx for a sync/single request. Search and reports use the registry Chinese index name and never carry machine codes.
 
-Indices share the A-share trading-day semantics: when the trading-day check is enabled, registered indices (`sh`/`sz` prefix or `.CSI` alias) participate in CN holiday filtering as `market=cn`, so indices are skipped on A-share holidays; a market-unknown non-index code keeps the existing fail-open behavior. `--force-run` forces execution on non-trading days.
+Indices share the A-share trading-day semantics: when the trading-day check is enabled, registered indices (`sh`/`sz` prefix or `.CSI` alias) participate in CN holiday filtering as `market=cn`, so indices are skipped on A-share holidays; A-shares with an SH/SZ/BJ exchange marker (e.g. `600519.SH`, `SH600519`, `000001.SZ`, `BJ920748`) are filtered as `market=cn` too; codes with an invalid exchange marker (e.g. `00700.SH`, `600519.BJ`, `SH00700`, `BJ600519`) and market-unknown non-index codes keep the existing fail-open behavior. `--force-run` forces execution on non-trading days.
 
 Index realtime quotes use a dedicated fixed chain: Tencent → Sina → Eastmoney single-stock endpoint → TickFlow. SH/SZ indices are requested with explicit symbols (`sh000016`/`sz399001`); CSI indices are served only by the Eastmoney single-stock endpoint (`2.{code}` secid). The explicit index identity is preserved end-to-end and never degrades into the colliding stock quote.
 
@@ -769,6 +806,23 @@ Registered indices are persisted under their lowercase canonical identity (`sh00
 - **Task / SSE / API metadata**: task lists and SSE events expose an optional `asset_type` (`stock`/`index`) derived from the submitted `analysis_target` (never re-guessed); history list items and stock-bar items gain the same optional field. Clients that do not know the field simply ignore it — the field is optional and additive.
 - **Web Dashboard identity keys**: `assetType` on tasks/reports/history wins first, and backend-guaranteed canonical codes are only **case-folded** (`SH000016` -> `sh000016`) — prefix/suffix regex canonical guessing is forbidden (it would fabricate `csi000300` from `000300.CSI` or treat `sz399300` as an independent canonical, violating the registry as the single asset-type authority). Only raw watchlist strings without a type use an exact canonical/display/alias hit on the loaded `assetType=index` rows of `stocks.index.json` (never normalize-then-match, never prefix-regex guessing; batch analysis stays disabled while the registry loads, and a load failure or request exceeding 10 seconds falls back to existing stock semantics). Row selection, active-task matching, and completed-task auto-selection bucket by asset type, so an index row and a same-code stock row keep independent states and completion auto-selects the correct canonical index report.
 
+### IBKR ledger sync
+
+Create an Activity Flex Query in IBKR Client Portal that includes the Trades and CashTransactions sections (add Open Positions as well if you want to reconcile holdings), note its Query ID, and set `IBKR_FLEX_STATEMENT_QUERY_ID` (falls back to `IBKR_FLEX_QUERY_ID`), then run:
+
+```bash
+python -m src.brokers.ibkr.sync
+```
+
+For the first import, use `--since 2024-01-01` to backfill history (chunked into windows of at most 365 days); by default it syncs roughly the last 400 days. `--dry-run` downloads and parses the statement and **never touches the database** — it does not initialize the ledger or run the startup migrations — so it is safe as a first-import preview. Back up `data/stock_analysis.db` before the first real import; to recover from a bad import, delete the affected rows with `note LIKE 'ibkr_flex%'` (both trades and cash rows carry the prefix; cash rows keep the broker description after it) or restore the backup, then re-run the sync. The target ledger account is matched strictly by `broker=IBKR`: a single IBKR account is used automatically, `--account-id` selects one when several exist and must itself be an active `broker=IBKR` account (otherwise it fails), and the sync never writes into another broker's account, so two brokers' positions and cash are never mixed. The Flex query must include **both** the Trades and CashTransactions sections, with the Trades section set to the **Executions** detail level (Orders-only fails explicitly). The field contract is: *a missing field means the template is misconfigured and fails loudly; a present-but-invalid value is a bad row that is skipped with a recorded reason.*
+
+| Section | Fields that must be selected |
+|---|---|
+| Trades | `Asset Class`, `Symbol`, `Listing Exchange`, `Currency`, `Quantity`, `Trade Price`, `Trade Date`, `Date/Time`, `Trade ID`, `Open/Close Indicator`, `Account ID` |
+| CashTransactions | `Type`, `Account ID`, `Currency`, `Amount`, `Transaction ID`, `Date/Time` (or `Report Date`) |
+
+A missing or empty field above fails immediately, so a misconfigured query can never look like "no trades / no cash". Dates may be `yyyymmdd` or `yyyy-MM-dd`, optionally with a `;HHMMSS` suffix. `Date/Time` (`dateTime`, or a `tradeTime`-only mapping) is **required**: same-day executions are committed in execution-time order and never degrade to `tradeID` order, because a trade id is not a time sequence — a sell ordered before its buy would be reported as an oversell and would block the symbol for the run. That order is guaranteed **within a sync**: the ledger replays by `(trade_date, id)`, so rows a symbol already has on a date being imported could not be interleaved correctly. The sync therefore refuses that case with an explicit error instead of guessing; remove those same-day rows or import that date separately. The check and the whole batch share one write transaction, so a concurrent manual/API write cannot slip in between them. An absent field is a template error; an unparseable time value skips that row. The Flex `Date/Time Separator`, `Date Format` and `Time Format` are all accepted — `20260102;093000`, `20260102,09:30:00`, `20260102 093000` and `20260102093000` parse identically, and only the time of day is used for ordering. A value that carries no clock at all is skipped rather than guessed. `Description` is optional. The sync is idempotent: trades deduplicate on IBKR `tradeID` and deposits/withdrawals on the cash-ledger `source_uid` column (IBKR `transactionID`), and a partial UNIQUE index on `(account_id, source_uid)` keeps concurrent syncs from double-booking. Only stock executions (per `buySell`) and Deposits/Withdrawals are imported; currency conversions (FX), dividends, withholding tax, fees, corporate actions (splits), and holdings on unsupported exchanges (e.g. BM / SBF / LSE / IBIS) are logged and skipped. The local ledger is long-only and cannot represent a short: buys marked as position-closing (IBKR `openCloseIndicator=C`, i.e. short covers) and sells marked as position-opening (`=O`, i.e. short opens) are skipped individually, so a short is never booked as a long. A later correctly-flagged open for the same symbol is still imported. Only an oversell blocks the symbol for the rest of the run. All of these are counted in `trades_skipped_unbalanced`. The `source_uid` column and its unique index are added by a startup migration; existing rows are untouched. The sync prints a JSON summary of inserted / duplicate / skipped / error counts.
+
 ### Use real Futu holdings as the analysis list
 
 Standard source installs (`pip install -r requirements.txt`), official Docker images, and Windows/macOS Desktop backends already include the pinned `futu-api==10.8.6808`. Install it manually from the [Futu OpenAPI SDK guide](https://openapi.futunn.com/futu-api-doc/en/intro/intro.html) only when using a reduced custom Python environment. After starting and signing in to Futu OpenD, run:
@@ -787,6 +841,21 @@ Only non-zero positions whose direction is explicitly `LONG` and whose Futu stat
 OpenD defaults to `127.0.0.1:11111`; override it with `FUTU_OPEND_HOST` / `FUTU_OPEND_PORT`. The pinned `futu-api==10.8.6808` networking layer uses IPv4 sockets, so `FUTU_OPEND_HOST` must be an IPv4 address or a hostname that resolves to IPv4; IPv6 addresses such as `::1` are unsupported. Inside a Docker container, `127.0.0.1` refers to the container itself. When OpenD runs on the host, set `FUTU_OPEND_HOST=host.docker.internal` on macOS or Windows; on Linux, add a `host.docker.internal:host-gateway` mapping to the container before using that hostname. Cross-host connections carry real account and position data, and [Futu recommends protocol encryption for real-trading connections](https://openapi.futunn.com/futu-api-doc/en/ftapi/protocol.html). This integration does not modify process-wide SDK encryption settings; prefer running OpenD on the same host, or use a trusted network or local port forwarding. When `FUTU_SECURITY_FIRM` is unset, discovery makes one call with the Futu SDK's official `SecurityFirm.NONE` auto-detection mode; it does not enumerate brokers or silently combine partial probe results. Set the variable explicitly when a fixed broker is required.
 
 If `--stocks` is also present, the Futu portfolio wins. Scheduled mode reloads real positions for every run instead of reusing a startup snapshot. If no Futu holdings qualify, stock analysis is skipped without falling back to `STOCK_LIST`; an enabled market review still runs according to its existing configuration. When no market review is requested either, the run does not refresh the stock index or construct the analysis pipeline; an enabled auto-backtest still runs as an independent step. A one-shot CLI exits non-zero only when SDK, OpenD, account discovery, position loading, or security classification fails inside the portfolio-resolution boundary. Trading-calendar, pipeline, and report failures after a successful portfolio import retain the existing analysis error semantics. An already running service or scheduler logs portfolio import errors and continues. This integration only reads accounts and positions; it does not place, modify, cancel, or unlock trades. Existing analysis logs include the stock symbols for the current run, but not account IDs, quantities, costs, or cash balances; redact those symbols as needed before sharing logs.
+
+
+### Use real IBKR holdings as the analysis list
+
+In IBKR Client Portal, create an Activity Flex Query (include the Open Positions section, XML format) and enable the Flex Web Service to get a token. Then set `IBKR_FLEX_TOKEN` and `IBKR_FLEX_QUERY_ID` and run:
+
+> Only the Open Positions section is required. If the query also includes Trades / Cash Transactions / Corporate Actions, those sections are downloaded but not read. Prefer a dedicated positions-only query so a holdings refresh does not pull the full statement.
+
+```bash
+python main.py --portfolio ibkr
+```
+
+`--portfolio ibkr` downloads a fresh statement through the Flex Web Service before every analysis run (`SendRequest` returns a reference code, then `GetStatement` is polled; generation-in-progress, server-busy, and throttling responses are retried a bounded number of times). No extra dependency is required. Holdings come from the Open Positions section and reflect IBKR's latest statement date (usually the previous trading day). Only `assetCategory=STK` rows with a positive position are analyzed, and multiple lots of the same holding are deduplicated; options, futures, FX, and short positions are excluded. Symbol conversion is limited to holdings whose `listingExchange` is NASDAQ / NYSE / ARCA / AMEX / BATS (US; class shares like `BRK B` are skipped), SEHK (HK; e.g. `700` → `HK00700`), and TSEJ (JP; e.g. `7203` → `7203.T`, plus alphanumeric codes such as `130A` → `130A.T`). Holdings on other exchanges (such as BM, SBF, LSE, IBIS) are logged as `symbol@exchange` and skipped. A Flex query without the Open Positions section, an invalid token or query ID, unparseable XML, or a stock row with a missing symbol or invalid quantity fails the whole import instead of returning a silently truncated result; error messages and logs never include the token.
+
+The `--stocks` override, per-run reload in scheduled mode, skipping stock analysis when no holdings qualify, one-shot CLI exit codes, and log-and-continue behavior in service / scheduler modes are the same as for the Futu portfolio import.
 
 ---
 
@@ -926,6 +995,10 @@ After a Multi-Agent result enters `StockAnalysisPipeline`, the Pipeline complete
 
 Any model-authored explanation at the top-level or nested dashboard location is removed at the shared Agent dashboard parsing boundary, so only the Pipeline constructs the final field. Invalid Agent signals follow the existing strategy-opinion validity rules and are excluded from runtime facts and public disagreement counts instead of being silently converted to `hold`. If free-form advice cannot resolve uniquely to an eight-state action, the shared resolver remains fail-closed: the report and history retain `action=None`, no explanation is generated, and no DecisionSignal is created; the Pipeline does not synthesize an action from `decision_type`. When a canonical action exists, the field is persisted with the dashboard in report history and completed before DecisionSignal extraction. Legacy reports, single-Agent/non-Agent paths, and compatibility callers without `runtime_facts` do not require this field. This phase does not add dedicated Web/Desktop rendering, a full trace, or the P2-P4 weighting and audit features.
 
+#### AGENT_DEBATE_ENABLED
+
+`AGENT_DEBATE_ENABLED` defaults to `false` and takes effect only with `AGENT_ARCH=multi`. When upstream strategy opinions disagree on direction or a buy or strong-buy opinion reaches 0.75 confidence, the Decision Agent receives a Bull/Bear brief with source references and a separate risk assessment. `quick` and `standard` run the Risk Agent before the decision when triggered. `full` and `specialist` use their existing risk stage. Enabling debate moves the `specialist` risk stage after strategy evaluation so it can consider those opinions. The run records the trigger reason and risk review status. A mandatory review must provide explicit `veto_buy` and `signal_adjustment` values. If the review fails, is incomplete, or runs out of time, the system defers buying and updates the report's position advice and intraday watch conditions. `AGENT_RISK_OVERRIDE` controls how a completed review vetoes buying in reports, stock chat replies, and chat history.
+
 ### AnalysisContextPack Low-Sensitivity Visibility (Issue #1389 P4)
 
 P4 adds `report.details.analysis_context_pack_overview`. History detail and completed `/api/v1/analysis/status/{task_id}` responses read the same low-sensitivity overview from the persisted `context_snapshot`; sync analysis responses also extract the overview from the just-persisted `analysis_history.context_snapshot`, so new records do not guarantee this field when `SAVE_CONTEXT_SNAPSHOT=false`. The Web report page renders a collapsed data-block summary after Strategy and News, with available/missing counts, non-zero other status counts, and trigger source in the header and data-block status, source, warnings, missing reasons, status counts, and news result count after expansion. API `details.context_snapshot` strips the top-level `analysis_context_pack_overview` so the raw snapshot panel does not duplicate the public overview.
@@ -1033,6 +1106,8 @@ The notification channel matrix and `--check-notify` CLI details are documented 
 3. Set `WECHAT_WEBHOOK_URL`
 
 ### Feishu
+
+Webhook and App Bot interactive cards can include a button to the Web workspace. The sender reads `FEISHU_CARD_WEB_URL` first and uses `DSA_WEB_URL` when it is unset or empty. Use an `http://` or `https://` address reachable by recipients. Clear both values to remove the button. `FEISHU_MAX_BYTES` sets the content budget per page. Pagination also checks the full JSON request body against a budget of 20,000 bytes for Webhook and 30,000 bytes for App Bot. If the workspace URL leaves too little room to paginate, the sender omits the button. [Feishu custom bot guide](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark message limits](https://open.larksuite.com/document/server-docs/im-v1/faq)
 
 > ⚠️ **Key distinction**: `FEISHU_WEBHOOK_SECRET` (webhook signing secret) and `FEISHU_APP_SECRET` (Feishu App Secret) are two completely different configuration variables and cannot be used interchangeably.
 
@@ -1330,12 +1405,12 @@ Configure multiple models, system auto-switches:
 ```bash
 # Gemini (primary)
 GEMINI_API_KEY=xxx
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-4-hydrogen
 
 # OpenAI compatible (backup)
 OPENAI_API_KEY=xxx
 OPENAI_BASE_URL=https://api.deepseek.com
-OPENAI_MODEL=deepseek-v4-flash
+OPENAI_MODEL=deepseek-flash
 # DeepSeek announced the shutdown of deepseek-chat / deepseek-reasoner on 2026/07/24; please migrate
 ```
 
@@ -1350,16 +1425,16 @@ See [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md). Most users only need to think in
 ```env
 # Primary: 3 Gemini keys rotate; Router switches on 429
 GEMINI_API_KEYS=key1,key2,key3
-LITELLM_MODEL=gemini/gemini-3.6-flash
+LITELLM_MODEL=gemini/gemini-4-hydrogen
 
 # Cross-model fallback: when all primary keys fail, try Claude → GPT
 # Requires ANTHROPIC_API_KEY, OPENAI_API_KEY
-LITELLM_FALLBACK_MODELS=anthropic/claude-sonnet-4-6,openai/gpt-6.1-terra
+LITELLM_FALLBACK_MODELS=anthropic/claude-sonnet-5-5,openai/gpt-6.1-terra
 ```
 
 > ⚠️ `LITELLM_MODEL` must include provider prefix (e.g. `gemini/`, `anthropic/`, `openai/`). Legacy `GEMINI_MODEL` (no prefix) is only used when `LITELLM_MODEL` is not set.
 
-**Vision model (image stock code extraction)**: See [LLM Config Guide - Vision](LLM_CONFIG_GUIDE_EN.md#advanced-feature-vision-model-config).
+**Vision model (image stock code extraction)**: See [LLM Config Guide - Vision Model Configuration](LLM_CONFIG_GUIDE_EN.md#4-vision-model-configuration).
 
 ### Debug Mode
 
@@ -1371,7 +1446,7 @@ Log file locations:
 - Regular logs: `logs/stock_analysis_YYYYMMDD.log`
 - Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log`
 
-Debug logs keep the app's own DEBUG messages, but LiteLLM internals default to `WARNING` to avoid token-level third-party noise during streaming generation. To inspect LiteLLM internals temporarily, set `LITELLM_LOG_LEVEL=DEBUG` in `.env`.
+Debug logs retain the application's own DEBUG messages (`LOG_LEVEL=DEBUG`) over the built-in native HTTPX + SSE transport without third-party SDK token-level log noise.
 
 ### SQLite Write Stability
 
@@ -1470,6 +1545,8 @@ Regular stock history report details no longer embed the extracted `source_type=
 
 ## Backtesting
 
+The quantitative dashboard compounds individual signal samples in sequence, including samples from the same day or with overlapping holding periods. For example, two same-day samples returning 10% each yield a compounded sample return of 21%. Equity, drawdown, and Sharpe describe the sample sequence. The calculation has no capital allocation or concurrent-position model.
+
 The backtesting module automatically validates historical AI analysis records against actual price movements, evaluating the accuracy of analysis recommendations.
 
 ### How It Works
@@ -1548,10 +1625,11 @@ FastAPI provides RESTful API service for configuration management and triggering
 - **Configuration Management** - View/modify watchlist
 - **Home workspace tri-view** - Home has History / Watchlist / Today tabs, with History as the default view; on mobile, each list's inner viewport owns vertical touch scrolling without an outer card clipping the gesture, while desktop cards keep their visual clipping boundary; a watchlist row opens its confirmed latest report with mouse or keyboard, and its notice always follows the current lookup-in-progress, lookup-failed, or confirmed-no-detail state; every stock-bar request and the data refresh after task completion enter the unsettled state immediately, so stale stock-bar and fallback reports stay unavailable while status is being reconfirmed or is unknown; Refresh retries both the watchlist and detail status, with per-stock fallback lookups using a fixed concurrency bound and obsolete batches cancelled on refresh or page-state changes; Watchlist supports batch submission for all stocks or only those not analyzed today
 - **Collapsible task panel** - The Home task panel can be collapsed or expanded; the collapsed state keeps pending/processing summaries visible, gives more sidebar space to the watchlist, and persists for the current page session
-- **UI Language Switch** - Toggle UI language (`zh`/`en`) on login page, shell/navigation, settings page, and shared controls; this switch is independent of `REPORT_LANGUAGE`. Stock Screening uses this setting for controls, task status, history and amount units. Company names, custom strategies and provider-written analysis retain their original text.
+- **UI Language Switch** - Toggle UI language (`zh`/`en`) on login page, shell/navigation, settings page, and shared controls; this switch is independent of `REPORT_LANGUAGE`. Stock Screening uses this setting for controls, task status, history and amount units. Company names, custom strategies and provider-written analysis retain their original text. The home strategy picker and the Ask AI strategy selector show built-in strategy names and descriptions in English; for a strategy with a built-in id, the name and the description are each translated only while they still match the bundled text, otherwise the API text is kept. Ask AI quick questions are sent verbatim as the chat message and are not translated with the UI language.
 - **Quick Analysis** - Trigger stock analysis via API; the Home page also provides a one-run market selector next to Market Review, so Docker/server mode can use the server default or a temporary single/multi-market scope
 - **Strategy selection** - The Home page supports explicitly selecting analysis strategy skills; when `skills` is omitted, analysis uses the server default strategy so legacy clients keep existing behavior
 - **Session-level Skill selection** - Ask Stock sessions persist their current Skill selection; refresh and session switching restore each session independently, while new sessions keep the server default
+- **Sending a chat to notification channels** - Ask Stock confirms delivery when at least one channel succeeds. If a notification rule skips the send, the page shows the reason. If every channel fails, check the server logs before retrying. If no channel is configured, add one in Settings.
 - **Today-state refresh safety** - Today and watchlist status loading uses history lookups with explicit timezone-aware date filtering and full pagination; a successful refresh from a newer stock-bar request is required to clear an unknown state, so stale in-flight responses cannot override completion refresh results
 - **First-run Setup Hint** - The Home page reads the read-only setup status and points users to Settings when required items such as the primary LLM channel or watchlist are missing
 - **Real-time Progress** - Analysis task status updates in real-time, supports parallel tasks; the regular stock-analysis path now prefers LiteLLM streaming during the LLM stage and pushes finer-grained `message/progress` updates through task SSE
@@ -1560,6 +1638,7 @@ FastAPI provides RESTful API service for configuration management and triggering
 - **Market review history dedicated entry** - Market review history is shown in a dedicated history entry and isolated from regular stock history; use `stock_code=MARKET` and `report_type=market_review` to view and replay only market-review records.
 - **Market review history replay** - Market review results are persisted with `report_type=market_review` and can be reopened from history list/detail or Markdown endpoints directly, without re-triggering a fresh analysis run.
 - **Reading report tables** - In the full stock report and market review, long text wraps within Markdown table cells. Scroll wide tables horizontally to see the remaining columns.
+- **Levels Chart** - Open a saved stock report in Web or Desktop and click **Levels Chart** in the **Action Levels** card to fetch daily price history on demand. It defaults to `60D` (switchable across `20D`, `40D`, `60D`, and `All`, where `All` includes every session returned by the current daily-history response), plotting close prices with MA5, MA20, optional main overlays (MA60, BOLL, off by default), default-off sub-panels (`RSI(14)`, `MACD`, `KDJ`), quantitative telemetry badges (R:R, RSI, BOLL bandwidth/squeeze, MACD, MA20 bias, annualized volatility, max drawdown, ATR%), and usable ideal entry, secondary entry, stop-loss, and take-profit levels. If the saved report price and current history show a clear price-scale mismatch, the chart keeps the price series but hides reference lines and explains why, avoiding overlays between adjusted history and older report levels; missing open/high/low values, close-synthesized fallback OHLC (`ohlc_synthesized=true`), or unadjusted history (`price_adjustment=unadjusted`) automatically omit unavailable Tooltip/KDJ/ATR readings or pause cross-session return/volatility/indicator calculations with a status notice. Select **Retry** when history is unavailable or the request fails. The feature requires no configuration.
 - **Market-position card** - A-share stock reports show a market theme layer and a stock position layer, separating market themes, primary theme, theme phase, stock role, and missing evidence.
 - **Input data-block visibility** - Regular analysis reports expose a low-sensitivity `AnalysisContextPack` overview through history details, sync responses, and completed task status; the Web report page shows the data-block summary collapsed after Strategy and News, with block status, source, missing reasons, and fallback summaries available on expansion.
 - **Ask-stock discussion object** - The server saves an accepted explicit code or a unique indexed name. Follow-ups, reloads, reopening and session switches restore server state. Explicit switches change the main object; comparisons only expand the current turn's scope, and an initial comparison does not select a main object. A report link is a hint, not confirmation. Execution failure or stopping does not undo accepted state.
@@ -1628,10 +1707,11 @@ For this feature, the product behavior is:
 > Note: filter market-review-only history via `GET /api/v1/history` with `stock_code=MARKET&report_type=market_review` to avoid mixing with regular stock history.
 > Note: `GET /api/v1/history/{record_id}/diagnostics` accepts either the history primary key ID or `query_id`, and returns a `normal/degraded/failed/unknown` summary, key pipeline components, and sanitized `copy_text`. Older reports without `context_snapshot.diagnostics` return `unknown` without affecting normal report reads.
 > Note: `GET /api/v1/history` list summaries can be paginated by `stock_code` for same-stock history and now include optional trend, summary, model, and analysis-time price/change fields. Older rows without persisted snapshots return empty values. `created_at` and `/api/v1/history/stocks` `last_analysis_time` are ISO 8601 timestamps with the server timezone offset; date filters are still interpreted as server-local dates. The Web report page's "History Trend" drawer reuses this endpoint.
+> The dashboard and History Trend drawer count their 30-day and 90-day ranges back from today's calendar date in Shanghai.
 > Note: `GET /api/v1/usage/dashboard` reuses the existing `llm_usage` audit table and adds no configuration key or database migration. It returns only persisted call counts, prompt/completion/total token aggregates, model-level usage, and recent call records; it does not infer model context windows or provider metadata.
 > Issue #1520 compatibility note: The `model`/`model_used` returned here is read-only historical snapshot metadata from each record, used only for trend drawer/history display. It does not alter runtime model/model-provider/base URL resolution, config migration, or cleanup semantics in the analysis path. Rollback is by reverting this commit; history query, API response shapes, and UI drawer consumption remain compatible.
 > Note: history detail, sync analysis responses, and completed task status responses expose a low-sensitivity input data-block overview at `report.details.analysis_context_pack_overview`; sync analysis responses depend on the just-persisted `analysis_history.context_snapshot`, so new records do not guarantee the overview when `SAVE_CONTEXT_SNAPSHOT=false`. `details.context_snapshot` strips that top-level field and does not return the full `AnalysisContextPack` or prompt summary.
-> Chat state: `POST /api/v1/agent/chat` and `/chat/stream` use the server session snapshot, not `context.stock_code` as fact. Report hints are reused only when canonical identity and stock/index type agree. Detail, accepted and non-stream responses expose `active_stock_context` (code/name/canonical/type), `session_state_version` and `session_generation`. One acceptance transaction saves the message, explicit Skills and object; execution consumes that snapshot and never writes the object back. Explicit switches remove stale attached data; comparisons only expand the explicitly confirmed turn scope. The real scope guard still rejects financial abbreviations/exchange fragments as stock parameters; tool names still require exact registry matches. General strategy questions without an object use an empty stock scope, while ambiguous/unconfirmed switches receive clarification. Explicit `context.report_language` still precedes global `REPORT_LANGUAGE`. Requests may include their known generation; conflicts return SSE `session_state_conflict` or non-stream HTTP 409. Refresh and retry manually, without automatic resend. With all new state fields absent (old API), Web shows unconfirmed instead of guessing from text; partial fields are protocol errors. See [session state and upgrades](LLM_CONFIG_GUIDE_EN.md#chat-session-state-and-upgrades) for legacy recovery and non-destructive rollback/re-upgrade.
+> Chat state: `POST /api/v1/agent/chat` and `/chat/stream` use the server session snapshot, not `context.stock_code` as fact. Report hints are reused only when canonical identity and stock/index type agree. Detail, accepted and non-stream responses expose `active_stock_context` (code/name/canonical/type), `session_state_version` and `session_generation`. One acceptance transaction saves the message, explicit Skills and object; execution consumes that snapshot and never writes the object back. Explicit switches remove stale attached data; comparisons only expand the explicitly confirmed turn scope. The real scope guard still rejects financial abbreviations/exchange fragments as stock parameters; tool names still require exact registry matches. General strategy questions without an object use an empty stock scope, while ambiguous/unconfirmed switches receive clarification. Explicit `context.report_language` still precedes global `REPORT_LANGUAGE`. Requests may include their known generation; conflicts return SSE `session_state_conflict` or non-stream HTTP 409. Refresh and retry manually, without automatic resend. With all new state fields absent (old API), Web shows unconfirmed instead of guessing from text; partial fields are protocol errors. See [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) for legacy compatibility details.
 
 > Session Skills: top-level `skills` is the sole request selection source. Omitted/null inherits saved choices, using runtime configuration defaults when unset. Explicit `[]` saves a cleared selection and uses built-in defaults, not a non-empty configured selection. Non-empty lists use existing catalog validation/deduplication; mixed entries retain valid ones, while all-invalid lists inherit without saving empty state. Legacy `context.skills/strategies` are removed. One acceptance transaction saves the message, explicit Skills and object before accepted. Detail's `session_state.selected_skill_ids` distinguishes unset `null`, cleared `[]` and saved lists. Web separates saved state from drafts: untouched follow-ups omit selection, and conflicts never promote drafts to saved choices. Session deletion also removes state.
 > Note: `POST /api/v1/backtest/run` adds `analysis_date_from` / `analysis_date_to` (`YYYY-MM-DD`) to filter candidates by analysis date range. When `analysis_date_from > analysis_date_to`, it returns 400 `invalid_params`.
@@ -1640,7 +1720,7 @@ For this feature, the product behavior is:
 
 > Compatibility audit evidence:
 > - Official references: LiteLLM OpenAI-compatible provider documentation <https://docs.litellm.ai/docs/providers/openai_compatible>, OpenAI Chat API <https://platform.openai.com/docs/api-reference/chat/create>, and DeepSeek API docs <https://api-docs.deepseek.com/>.
-> - Dependency boundary: this repo currently pins `litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0` (see `requirements.txt`); the compatibility regressions for this path were verified under that dependency window.
+> - Runtime transport: this repo uses the built-in native HTTPX + SSE transport (see [Native HTTPX Transport](llm-native-transport.md)), and the compatibility regressions for this path are verified under it.
 > - Verifiable tests:
 >   - `tests/test_llm_channel_config.py` (configuration priority and provider/base URL mapping)
 >   - `tests/test_market_review_runtime.py` (`build_market_review_runtime` shared assembly path)
@@ -1714,6 +1794,7 @@ python main.py --serve-only --host 0.0.0.0 --port 8888
 | US stocks | 1-5 letters, optional `.X` suffix | `AAPL`, `TSLA`, `BRK.B` |
 | Japanese stocks | Yahoo `.T` suffix | `7203.T`, `6758.T` |
 | Korean stocks | Yahoo `.KS` / `.KQ` suffix | `005930.KS`, `247540.KQ` |
+| Australian stocks | Yahoo `.AX` suffix (required; see [ASX support](asx_support.md)) | `BHP.AX`, `A2M.AX`, `A200.AX` |
 
 ### Notes
 
@@ -1733,6 +1814,8 @@ A: AkShare uses scraping mechanism, may be temporarily rate-limited. System has 
 
 ### Q: How to add watchlist stocks?
 A: Modify the `STOCK_LIST` environment variable. English commas are recommended between codes. Chinese commas, enumeration commas, semicolons, spaces, and newlines are also recognized and are normalized to English commas after saving in Web settings or using watchlist add/remove actions.
+
+Removing the last code through the watchlist API saves `STOCK_LIST=,`. Each API worker reads this as an explicitly empty list. A manually set `STOCK_LIST=` falls back to the current process environment.
 
 Watchlist actions and saves containing only `STOCK_LIST` refresh the stock list while preserving other runtime settings and container environment overrides. Partial configuration saves are not blocked by existing, unrelated LLM channel or model selection errors. Changes to models, channels, routing files, or related credentials still validate the full model dependencies, and so does any save that enables an Agent path: switching `AGENT_BACKEND` / `AGENT_GENERATION_BACKEND` to LiteLLM (including `auto`), setting `AGENT_MODE=true`, or configuring `AGENT_SKILLS` to anything other than `all`. The last two drive the regular analysis Agent branch, which builds its own `LLMToolAdapter` and is not governed by `AGENT_BACKEND`. Saves that only disable `AGENT_MODE`, set `AGENT_SKILLS` to `all` or empty, or change unrelated keys are unaffected by the LLM configuration. An existing retired `codex_app_server` value may remain without blocking unrelated saves; explicitly saving or importing that value is still rejected. Existing model errors require a separate correction; a successful watchlist save does not establish that the model configuration is valid.
 
@@ -1773,6 +1856,8 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 - This admission-filter change is isolated to retrieval post-filtering and does not alter model names, provider settings, Base URL, LiteLLM route semantics, or runtime config migration/cleanup behavior.
 - `get_realtime_quote` does not use `stock_daily` as a realtime-quote cache and does not write intraday quotes into the daily-bar table; realtime quote caching should use a dedicated realtime store if needed.
 
+Industry intelligence requests a 180-day window from the search provider. Actual recall depends on how the provider handles that request. The application applies its own date filter and relevance checks before merging copies with the same title and publication date. Undated results are marked as unsuitable for short-term catalyst evidence.
+
 ## Agent Event Monitor
 
 When `AGENT_EVENT_MONITOR_ENABLED=true`, schedule mode runs the alert worker every `AGENT_EVENT_MONITOR_INTERVAL_MINUTES` minutes. The worker reads enabled rules created through the Alert API and continues to support legacy rules in `AGENT_EVENT_ALERT_RULES_JSON`; triggered alerts still go through the existing notification channels. Alert API / Web persisted rules support price, change-percent, volume, daily technical indicators, `watchlist`, `portfolio_holdings`, `portfolio_account`, and `market` Market Light targets; legacy JSON still supports only the three basic rule types.
@@ -1808,6 +1893,31 @@ AGENT_EVENT_ALERT_RULES_JSON=[{"stock_code":"600519","alert_type":"price_cross",
 The worker writes `triggered`, `skipped`, `degraded`, and `failed` rows to `alert_triggers` as evaluation history; normal non-triggered checks do not write history. For DB-persisted rules, `triggered` history is best-effort deduplicated by `rule_id + target + data_source + data_timestamp`: repeated hits for the same data point reuse the earliest trigger row, while records without `data_timestamp` are not deduplicated. Real triggers write per-channel attempts to `alert_notifications`, and Alert API persisted rules write business cooldown state to `alert_cooldowns`; if the persisted cooldown read fails, the worker temporarily falls back to the in-process fingerprint guard to avoid repeated notifications during the DB failure. Legacy `AGENT_EVENT_ALERT_RULES_JSON` rules continue to use the in-process fingerprint suppressor and do not write persisted cooldown state; the notification infrastructure `notification_noise.py` guard remains independent. The Web rule list uses the backend-provided `cooldown_active` flag instead of browser-local timezone parsing to decide whether a rule is cooling down.
 
 Technical indicator rules use daily-close edge triggers only. Partial-bar handling is a server-local-time + 16:00 heuristic and does not implement market-calendar precision. `watchlist` rules refresh and expand `STOCK_LIST` each worker run, `portfolio_holdings` expands non-zero snapshot positions with symbol de-duplication, and `portfolio_account` reuses the portfolio risk service for account-level aggregate evaluation. `market` rules accept only `cn|hk|us|jp|kr` targets and use structured `MarketLightSnapshot` data; `trade_date` comes from the current market overview, `data_quality=unavailable` skips triggering, non-trading days are skipped by the trading-day gate, and `market_light_score_drop` compares score across trading days only. The WebUI "Alerts" page can manage persisted rules, run one-shot dry-run tests, and view trigger history, notification attempts, and read-only cooldown state; cooldown on batch rules is a parent-rule summary, while child-target cooldown details are visible through trigger history. See [Real-Time Alert Center](alerts.md) for detailed boundaries.
+
+---
+
+## Read-Only MCP Stdio Server (Optional)
+
+External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can connect to DSA over an optional read-only stdio MCP server.
+
+1. Install the optional dependency (kept out of core `requirements.txt`):
+
+   ```bash
+   pip install "mcp>=1.0.0,<2"
+   ```
+
+2. Configure your MCP client to run:
+
+   ```bash
+   python -m src.mcp_server
+   ```
+
+   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
+
+Default safety boundaries:
+- Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock`, `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
+- `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.
 
 ---
 

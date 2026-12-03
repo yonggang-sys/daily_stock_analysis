@@ -6,16 +6,24 @@ Normalizes function-calling / tool-use across all providers into a unified
 interface consumed by the AgentExecutor, via LiteLLM.
 """
 
+import copy
 import json
 import logging
 import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-import litellm
-from litellm import Router
+from src.llm.transport import (
+    NativeConfigError,
+    can_register_model,
+    create_router,
+    dispatch_completion,
+    get_model_cost,
+    register_model,
+    resolve_exception_types,
+)
 
 from src.config import (
     extra_litellm_params,
@@ -36,6 +44,7 @@ from src.agent.provider_trace import (
     trace_model_matches,
 )
 from src.llm.errors import call_litellm_with_param_recovery
+from src.core.stock_execution_context import raise_if_stock_cancelled
 from src.llm.backend_registry import (
     AUTO_AGENT_BACKEND_ID,
     GENERATION_ONLY_BACKEND_IDS,
@@ -43,7 +52,11 @@ from src.llm.backend_registry import (
     resolve_agent_generation_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
-from src.llm.generation_params import apply_litellm_generation_params, resolve_litellm_wire_model
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_anthropic_max_tokens_for_route,
+    resolve_litellm_wire_model,
+)
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -53,25 +66,12 @@ from src.llm.provider_cache import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 本项目不注册 LiteLLM success callback，用量从响应自身统计。LiteLLM 默认会为每个
-# streaming chunk 向全局线程池提交一次 asyncio.run() 日志任务；Windows 上每次都会新建
-# Proactor 事件循环和回环 socketpair，长报告产生数千次，既耗 CPU，又会让线程池卡在
-# socketpair 的 accept() 上，导致 CLI 打印「程序执行完成」后进程无法退出。
-litellm.disable_streaming_logging = True
+Router = create_router
 
 
-def _resolve_litellm_exception(name: str) -> type[BaseException]:
-    """Return a catchable LiteLLM exception class even in stubbed test environments."""
-    exc = getattr(litellm, name, None)
-    if isinstance(exc, type) and issubclass(exc, BaseException):
-        return exc
-
-    class _FallbackLiteLLMError(Exception):
-        pass
-
-    _FallbackLiteLLMError.__name__ = f"Fallback{name}"
-    return _FallbackLiteLLMError
+def _resolve_litellm_exception(name: str) -> Tuple[type[BaseException], ...]:
+    """Return catchable native exception classes for the given error name."""
+    return resolve_exception_types(name)
 
 
 # ============================================================
@@ -97,8 +97,9 @@ class LLMResponse:
     provider_blocks: List[Dict[str, Any]] = field(default_factory=list)  # Opaque provider content blocks (e.g. Claude thinking/redacted_thinking)
     usage: Dict[str, Any] = field(default_factory=dict)       # token usage info
     provider: str = ""                     # which provider handled this call
-    model: str = ""                        # full model name used (e.g. gemini/gemini-3.6-flash), for report meta
+    model: str = ""                        # full model name used (e.g. gemini/gemini-4-hydrogen), for report meta
     raw: Any = None                        # raw provider response for debugging
+    finish_reason: Optional[str] = None    # normalized stop/finish reason (e.g. "stop", "tool_calls", "length")
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -107,6 +108,13 @@ _AUTO_THINKING_MODELS: List[str] = ["deepseek-reasoner", "deepseek-r1", "qwq"]
 # Models that need explicit opt-in via extra_body; payload decoupled from model name.
 _OPT_IN_THINKING_MODELS: Dict[str, dict] = {
     "deepseek-chat": {"thinking": {"type": "enabled"}},
+}
+
+# Reasoning models whose hidden reasoning can exhaust the whole completion
+# budget and return HTTP 200 with empty ``content``. Capping the effort keeps
+# the final answer inside ``max_tokens``.
+_REASONING_EFFORT_LOW_MODELS: Dict[str, dict] = {
+    "minimax-m3.1-flash": {"reasoning_effort": "low"},
 }
 
 # Custom model pricing for models not in LiteLLM's built-in price list.
@@ -215,7 +223,23 @@ def _object_to_dict(value: Any) -> Dict[str, Any]:
         except Exception:
             pass
     result: Dict[str, Any] = {}
-    for key in ("type", "text", "content", "thinking", "signature", "data"):
+    for key in (
+        "type",
+        "text",
+        "content",
+        "thinking",
+        "signature",
+        "data",
+        "thought",
+        "thoughtSignature",
+        "thought_signature",
+        "functionCall",
+        "encrypted_content",
+        "summary",
+        "id",
+        "name",
+        "input",
+    ):
         if hasattr(value, key):
             result[key] = getattr(value, key)
     return result
@@ -237,7 +261,11 @@ def _extract_provider_blocks(choice: Any) -> Tuple[List[Dict[str, Any]], Optiona
     for owner in (message, choice):
         if owner is None:
             continue
+        has_provider_blocks = isinstance(getattr(owner, "provider_blocks", None), list)
         for attr in ("content", "content_blocks", "provider_blocks", "thinking_blocks"):
+            if attr == "thinking_blocks" and has_provider_blocks:
+                # Avoid duplicating thinking blocks already preserved in ordered provider_blocks.
+                continue
             value = getattr(owner, attr, None)
             if isinstance(value, list):
                 block_sources.append(value)
@@ -309,11 +337,77 @@ def get_thinking_extra_body(model: str) -> Optional[dict]:
       Return None to avoid duplicate activation.
     - Opt-in models (_OPT_IN_THINKING_MODELS: deepseek-chat): Return the activation
       payload to explicitly enable thinking mode.
+    - Budget-capped reasoning models (_REASONING_EFFORT_LOW_MODELS: MiniMax-M3.1-Flash):
+      Return a low-effort payload so hidden reasoning cannot consume the whole
+      completion budget and leave an empty answer.
     - All other models: Return None (no thinking mode).
     """
     if _model_matches(model, _AUTO_THINKING_MODELS):
         return None
-    return _get_opt_in_payload(model, _OPT_IN_THINKING_MODELS)
+    return (
+        _get_opt_in_payload(model, _OPT_IN_THINKING_MODELS)
+        or _get_opt_in_payload(model, _REASONING_EFFORT_LOW_MODELS)
+    )
+
+
+def merge_thinking_extra_body(
+    params: Mapping[str, Any],
+    default_extra: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Merge default thinking/reasoning extra_body without overwriting explicit config.
+
+    Precedence: explicit deployment/request configuration (either inside
+    ``extra_body`` or as a matching top-level parameter such as
+    ``reasoning_effort`` or ``thinking``) always wins over defaults.
+    Returns ``None`` when there is nothing to set or when an existing non-dict
+    ``extra_body`` should be left untouched.
+    """
+    existing_extra = params.get("extra_body")
+    if existing_extra is not None and not isinstance(existing_extra, Mapping):
+        return None
+    merged: Dict[str, Any] = copy.deepcopy(dict(existing_extra)) if isinstance(existing_extra, Mapping) else {}
+    if not default_extra:
+        return merged if isinstance(existing_extra, Mapping) else None
+    added = False
+    for key, value in default_extra.items():
+        if key in merged or (key in params and params.get(key) is not None):
+            continue
+        merged[key] = copy.deepcopy(value)
+        added = True
+    if not added and not isinstance(existing_extra, Mapping):
+        return None
+    return merged
+
+
+def apply_thinking_extra_body_to_model_list(
+    model_list: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Return a copied Router model_list with per-deployment default extra_body merged."""
+    prepared: List[Dict[str, Any]] = []
+    for entry in model_list or []:
+        if not isinstance(entry, dict):
+            prepared.append(entry)
+            continue
+        raw_params = entry.get("litellm_params")
+        if not isinstance(raw_params, dict):
+            prepared.append(dict(entry))
+            continue
+        wire_model = str(raw_params.get("model") or entry.get("model_name") or "").strip()
+        model_short = wire_model.split("/")[-1] if "/" in wire_model else wire_model
+        default_extra = get_thinking_extra_body(model_short)
+        if not default_extra:
+            prepared.append(dict(entry))
+            continue
+        merged_extra = merge_thinking_extra_body(raw_params, default_extra)
+        if merged_extra is None:
+            prepared.append(dict(entry))
+            continue
+        new_params = dict(raw_params)
+        new_params["extra_body"] = merged_extra
+        new_entry = dict(entry)
+        new_entry["litellm_params"] = new_params
+        prepared.append(new_entry)
+    return prepared
 
 
 def resolve_fallback_litellm_wire_models(
@@ -365,6 +459,7 @@ class LLMToolAdapter:
         config = config or get_config()
         self._config = config
         self._router = None          # litellm Router (multi-key primary model)
+        self._router_has_merged_extra_body = False
         self._legacy_router_model_list: List[Dict[str, Any]] = []
         self._litellm_available = False
         self._backend_error: Optional[GenerationError] = None
@@ -381,11 +476,7 @@ class LLMToolAdapter:
         """
         for model_name, pricing in _CUSTOM_MODEL_PRICING.items():
             try:
-                litellm.register_model(
-                    {
-                        model_name: pricing
-                    }
-                )
+                register_model({model_name: pricing})
                 logger.debug(f"Registered custom pricing for {model_name}")
             except Exception as e:
                 logger.debug(f"Model {model_name} may already be registered or pricing error: {e}")
@@ -399,6 +490,7 @@ class LLMToolAdapter:
     def _init_litellm(self) -> None:
         """Initialize litellm Router from channels / YAML / legacy keys."""
         config = self._config
+        self._router_has_merged_extra_body = False
         self._legacy_router_model_list = []
         try:
             self._generation_backend_id = resolve_agent_generation_backend_id(config)
@@ -495,17 +587,38 @@ class LLMToolAdapter:
                 )
                 logger.warning("Agent LLM: no Agent-safe channel deployments after Hermes filtering")
                 return
-            self._router = Router(
-                model_list=model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
+            prepared_model_list = apply_thinking_extra_body_to_model_list(model_list)
+            try:
+                self._router = create_router(
+                    prepared_model_list,
+                    routing_strategy="simple-shuffle",
+                    num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
+                )
+            except NativeConfigError as exc:
+                self._backend_error = GenerationError(
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
+                    stage="generation",
+                    retryable=False,
+                    fallbackable=False,
+                    backend=LITELLM_BACKEND_ID,
+                    provider=exc.llm_provider or "native",
+                    details={
+                        "reason": exc.error_code or "native_transport_unsupported",
+                        "message": str(exc),
+                        "primary_model": litellm_model,
+                    },
+                )
+                logger.error("Agent LLM: native transport rejected channel/YAML router config: %s", exc)
+                return
+            self._router_has_merged_extra_body = True
             unique_models = list(dict.fromkeys(
                 e['litellm_params']['model'] for e in model_list
             ))
             logger.info(
                 f"Agent LLM: Router initialized from channels/YAML — "
-                f"{len(model_list)} deployment(s), models: {unique_models}"
+                f"{len(prepared_model_list)} deployment(s), models: {unique_models}"
             )
             return
 
@@ -521,7 +634,7 @@ class LLMToolAdapter:
 
         if len(keys) > 1:
             ep = extra_litellm_params(litellm_model, config)
-            legacy_model_list = [
+            legacy_model_list = apply_thinking_extra_body_to_model_list([
                 {
                     "model_name": litellm_model,
                     "litellm_params": {
@@ -531,13 +644,33 @@ class LLMToolAdapter:
                     },
                 }
                 for k in keys
-            ]
+            ])
             self._legacy_router_model_list = legacy_model_list
-            self._router = Router(
-                model_list=legacy_model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
+            try:
+                self._router = create_router(
+                    legacy_model_list,
+                    routing_strategy="simple-shuffle",
+                    num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
+                )
+            except NativeConfigError as exc:
+                self._backend_error = GenerationError(
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
+                    stage="generation",
+                    retryable=False,
+                    fallbackable=False,
+                    backend=LITELLM_BACKEND_ID,
+                    provider=exc.llm_provider or "native",
+                    details={
+                        "reason": exc.error_code or "native_transport_unsupported",
+                        "message": str(exc),
+                        "primary_model": litellm_model,
+                    },
+                )
+                logger.error("Agent LLM: native transport rejected legacy router config: %s", exc)
+                return
+            self._router_has_merged_extra_body = True
             logger.info(
                 f"Agent LLM: Legacy Router initialized with {len(keys)} keys "
                 f"for {litellm_model}"
@@ -617,9 +750,13 @@ class LLMToolAdapter:
         """Shared completion path for both tool and text-only calls."""
         config = self._config
         if self._backend_error is not None:
+            detail_msg = ""
+            if isinstance(self._backend_error.details, dict):
+                detail_msg = str(self._backend_error.details.get("message") or "").strip()
             error_msg = (
-                "Agent generation backend configuration error: "
-                f"{self._backend_error.message}"
+                f"Agent generation backend configuration error: {detail_msg}"
+                if detail_msg
+                else f"Agent generation backend configuration error: {self._backend_error.message}"
             )
             logger.error(error_msg)
             return LLMResponse(content=error_msg, provider="error")
@@ -638,6 +775,7 @@ class LLMToolAdapter:
         last_error = None
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
+            raise_if_stock_cancelled()
             remaining_timeout = timeout
             if timeout is not None and timeout > 0:
                 remaining_timeout = max(0.0, float(timeout) - (time.time() - started_at))
@@ -656,6 +794,7 @@ class LLMToolAdapter:
                     timeout=remaining_timeout,
                 )
             except Exception as e:
+                raise_if_stock_cancelled()
                 if isinstance(e, _resolve_litellm_exception("RateLimitError")):
                     logger.warning("Agent LLM rate-limited on %s: %s", model, e)
                     last_error = e
@@ -722,9 +861,6 @@ class LLMToolAdapter:
         if timeout is not None:
             call_kwargs["timeout"] = timeout
 
-        if extra:
-            call_kwargs["extra_body"] = extra
-
         if tools:
             call_kwargs["tools"] = tools
 
@@ -740,11 +876,26 @@ class LLMToolAdapter:
         recovery_model_list = resolution.model_list or self._config.llm_model_list
         if self._router and model == agent_primary_model and not use_channel_router:
             recovery_model_list = self._legacy_router_model_list or self._config.llm_model_list
-        if not uses_router:
-            keys = get_api_keys_for_model(model, self._config)
-            if keys:
-                call_kwargs["api_key"] = keys[0]
-            call_kwargs.update(extra_litellm_params(model, self._config))
+        if uses_router and getattr(self, "_router_has_merged_extra_body", False):
+            recovery_model_list = apply_thinking_extra_body_to_model_list(recovery_model_list)
+        else:
+            if not uses_router:
+                keys = get_api_keys_for_model(model, self._config)
+                if keys:
+                    call_kwargs["api_key"] = keys[0]
+                call_kwargs.update(extra_litellm_params(model, self._config))
+            merged_extra = merge_thinking_extra_body(call_kwargs, extra)
+            if merged_extra is not None:
+                call_kwargs["extra_body"] = merged_extra
+        anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+            model,
+            self._config,
+            model_list=recovery_model_list,
+            call_kwargs=call_kwargs,
+            requested_max_tokens=max_tokens,
+        )
+        if anthropic_max_tokens is not None:
+            call_kwargs["max_tokens"] = anthropic_max_tokens
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             model,
@@ -775,7 +926,7 @@ class LLMToolAdapter:
         if use_channel_router and self._router and model in _router_model_names:
             # Channel / YAML path: Router manages all models in its model_list
             response = call_litellm_with_param_recovery(
-                lambda kwargs: self._router.completion(**kwargs),
+                lambda kwargs: dispatch_completion(router=self._router, config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -784,7 +935,7 @@ class LLMToolAdapter:
         elif self._router and model == agent_primary_model and not use_channel_router:
             # Legacy path: Router for primary model multi-key
             response = call_litellm_with_param_recovery(
-                lambda kwargs: self._router.completion(**kwargs),
+                lambda kwargs: dispatch_completion(router=self._router, config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -795,7 +946,7 @@ class LLMToolAdapter:
             # providers like groq/ or bedrock/ that are not in the Router
             # model_list even when channel mode is active)
             response = call_litellm_with_param_recovery(
-                lambda kwargs: litellm.completion(**kwargs),
+                lambda kwargs: dispatch_completion(config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -896,10 +1047,17 @@ class LLMToolAdapter:
                     openai_msg["reasoning_content"] = msg["reasoning_content"]
                 openai_messages.append(openai_msg)
             else:
-                openai_messages.append({
+                converted_msg: Dict[str, Any] = {
                     "role": msg["role"],
-                    "content": msg["content"],
-                })
+                    "content": (
+                        msg.get("provider_blocks")
+                        if msg["role"] == "assistant" and msg.get("provider_blocks")
+                        else msg["content"]
+                    ),
+                }
+                if msg["role"] == "assistant" and msg.get("reasoning_content") is not None:
+                    converted_msg["reasoning_content"] = msg["reasoning_content"]
+                openai_messages.append(converted_msg)
         return openai_messages
 
     def _trace_provider_for_target(self, target_model: Optional[str]) -> str:
@@ -923,6 +1081,12 @@ class LLMToolAdapter:
     ) -> LLMResponse:
         """Parse litellm OpenAI-compatible response into LLMResponse."""
         choice = response.choices[0]
+        raw_finish_reason = getattr(choice, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
         tool_calls: List[ToolCall] = []
 
         provider_blocks, provider_text = _extract_provider_blocks(choice)
@@ -995,6 +1159,7 @@ class LLMToolAdapter:
             provider=provider_name,
             model=model,
             raw=response,
+            finish_reason=finish_reason,
         )
 
 
@@ -1002,12 +1167,9 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
     """Register zero-cost pricing for unknown OpenAI-compatible models."""
     if not models:
         return
-    register = getattr(litellm, "register_model", None)
-    if not callable(register):
+    if not can_register_model():
         return
-    cost_map = getattr(litellm, "model_cost", {})
-    if not isinstance(cost_map, dict):
-        cost_map = {}
+    cost_map = get_model_cost()
     for model in models:
         provider, wire_model = _split_provider_model(str(model))
         if provider != "openai":
@@ -1019,7 +1181,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
             if wire_model in cost_map:
                 continue
             try:
-                register({wire_model: dict(custom_pricing)})
+                register_model({wire_model: dict(custom_pricing)})
                 logger.debug("Registered custom pricing for %s", wire_model)
             except Exception as exc:
                 logger.debug(
@@ -1032,7 +1194,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
         if wire_model in cost_map or wire_model in _FALLBACK_MODEL_PRICING_REGISTERED:
             continue
         try:
-            register({wire_model: dict(_FALLBACK_MODEL_PRICING)})
+            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)})
             _FALLBACK_MODEL_PRICING_REGISTERED.add(wire_model)
             logger.debug("Registered fallback pricing for %s", wire_model)
         except Exception as exc:

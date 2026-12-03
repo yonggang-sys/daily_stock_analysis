@@ -33,6 +33,7 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "calculate_ma":               "计算均线系统",
     "get_volume_analysis":        "分析量能变化",
     "analyze_pattern":            "识别K线形态",
+    "calculate_quant_factors":    "计算量化多因子",
     "get_market_indices":         "获取市场指数",
     "get_sector_rankings":        "分析行业板块",
     "get_skill_backtest_summary": "获取技能回测概览",
@@ -73,7 +74,7 @@ def _build_agent_chat_context(request: ChatRequest, config, skills: Optional[Lis
     if skills is not None:
         context["skills"] = skills
     report_language = context.get("report_language")
-    if report_language is None or (isinstance(report_language, str) and not report_language.strip()):
+    if not isinstance(report_language, str) or not report_language.strip():
         context["report_language"] = config.report_language
     return context
 
@@ -154,6 +155,14 @@ class SkillInfo(BaseModel):
     id: str
     name: str
     description: str
+    category: Optional[str] = None
+
+
+class LegacyStrategyInfo(BaseModel):
+    id: str
+    name: str
+    description: str
+
 
 class SkillsResponse(BaseModel):
     skills: List[SkillInfo]
@@ -161,7 +170,7 @@ class SkillsResponse(BaseModel):
 
 
 class StrategiesResponse(BaseModel):
-    strategies: List[SkillInfo]
+    strategies: List[LegacyStrategyInfo]
     default_strategy_id: str = ""
 
 
@@ -231,7 +240,12 @@ def _build_skills_response(config) -> SkillsResponse:
         ),
     )
     skills = [
-        SkillInfo(id=skill.name, name=skill.display_name, description=skill.description)
+        SkillInfo(
+            id=skill.name,
+            name=skill.display_name,
+            description=skill.description,
+            category=getattr(skill, "category", None) or None,
+        )
         for skill in available_skills
     ]
     return SkillsResponse(
@@ -253,7 +267,10 @@ async def get_strategies():
     """Compatibility alias for legacy clients."""
     payload = _build_skills_response(get_config())
     return StrategiesResponse(
-        strategies=payload.skills,
+        strategies=[
+            LegacyStrategyInfo(id=skill.id, name=skill.name, description=skill.description)
+            for skill in payload.skills
+        ],
         default_strategy_id=payload.default_skill_id,
     )
 
@@ -382,17 +399,29 @@ async def send_chat_to_notification(request: SendChatRequest):
     from src.notification import NotificationService
 
     loop = asyncio.get_running_loop()
-    success = await loop.run_in_executor(
+    result = await loop.run_in_executor(
         None,
-        lambda: NotificationService().send(request.content),
+        lambda: NotificationService().send_with_results(request.content),
     )
-    if not success:
+    if result.success:
+        return {"success": True}
+    if result.status == "no_channel":
         return {
             "success": False,
             "error": "no_channels",
             "message": "未配置通知渠道，请先在设置中配置",
         }
-    return {"success": True}
+    if result.status == "noise_suppressed":
+        return {
+            "success": False,
+            "error": "noise_suppressed",
+            "message": result.message or "通知降噪规则已跳过本次发送。",
+        }
+    return {
+        "success": False,
+        "error": "all_failed",
+        "message": "通知渠道发送失败，请查看服务日志后重试。",
+    }
 
 
 def _build_executor(config, skills: Optional[List[str]] = None):

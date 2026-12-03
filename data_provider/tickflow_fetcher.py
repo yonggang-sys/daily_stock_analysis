@@ -231,7 +231,11 @@ class TickFlowFetcher(BaseFetcher):
 
         normalized = normalized.dropna(subset=["date", "close", "volume"])
         normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
-        return normalized[["code", *STANDARD_COLUMNS]]
+        result = normalized[["code", *STANDARD_COLUMNS]]
+        result.attrs["price_adjustment"] = (
+            "unadjusted" if self.kline_adjust == "none" else self.kline_adjust
+        )
+        return result
 
     @staticmethod
     def _safe_float(value: Any) -> Optional[float]:
@@ -1052,8 +1056,8 @@ class TickFlowFetcher(BaseFetcher):
 
         return results or None
 
-    def get_market_stats(self) -> Optional[Dict[str, Any]]:
-        """Calculate A-share market breadth from TickFlow universe quotes."""
+    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[Dict[str, Any]]:
+        """Calculate A-share market breadth from a new TickFlow universe quote request."""
         client = self._get_client()
         if client is None:
             return None

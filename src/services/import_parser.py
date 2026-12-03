@@ -10,6 +10,7 @@ Parse CSV/Excel/clipboard text into stock items (code, name, confidence).
 from __future__ import annotations
 
 import codecs
+import csv
 import io
 import logging
 import re
@@ -120,7 +121,7 @@ def _parse_dataframe(df: pd.DataFrame) -> List[Tuple[Optional[str], Optional[str
         if not code and name_val:
             code = resolve_name_to_code(name_val)
             if not code:
-                logger.debug(f"[ImportParser] 名称解析失败: {name_val}")
+                logger.debug(f"[ImportParser] Name resolution failed: {name_val}")
 
         result.append((code, name_val if name_val else None, "medium"))
     return result
@@ -146,7 +147,10 @@ def parse_import_from_bytes(data: bytes, filename: Optional[str] = None) -> List
     ext = ""
     if filename:
         ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    logger.debug(f"[ImportParser] 开始解析文件: filename={filename or '-'}, ext={ext or '-'}, bytes={len(data)}")
+    logger.debug(
+        f"[ImportParser] Starting file parse: "
+        f"filename={filename or '-'}, ext={ext or '-'}, bytes={len(data)}"
+    )
 
     looks_like_zip = len(data) >= 4 and data[:4] == b"PK\x03\x04"
 
@@ -173,7 +177,7 @@ def parse_import_from_bytes(data: bytes, filename: Optional[str] = None) -> List
                 )
                 raise ValueError(f"Excel 解析失败: {e}。{hint}") from e
             # For extension-only mismatch (e.g. csv named .xlsx), fallback to text parsing.
-            logger.warning(f"扩展名为 .xlsx 但未解析为 Excel，将回退文本解析: {e}")
+            logger.warning(f"Extension is .xlsx but failed to parse as Excel, falling back to text parsing: {e}")
 
     # .xls not supported
     if ext == ".xls":
@@ -198,7 +202,7 @@ def parse_import_from_bytes(data: bytes, filename: Optional[str] = None) -> List
     # e.g. "00700\n600519" or "code\n00700" - pandas with sep=None can produce wrong results
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     if _should_use_single_column_fast_path(lines):
-        rows = [[ln] for ln in lines]
+        rows = [[row[0].strip()] for row in csv.reader(lines)]
         df = pd.DataFrame(rows)
         first_row = [str(x).strip().lower() for x in df.iloc[0].tolist()]
         if any(c in _CODE_ALIASES or c in _NAME_ALIASES for c in first_row):
@@ -253,6 +257,6 @@ def parse_import_from_text(text: str) -> List[Tuple[Optional[str], Optional[str]
     if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         raise ValueError(f"文本超过 {MAX_TEXT_BYTES // 1024}KB 限制")
 
-    logger.debug(f"[ImportParser] 开始解析粘贴文本: bytes={len(text.encode('utf-8'))}")
+    logger.debug(f"[ImportParser] Starting pasted text parse: bytes={len(text.encode('utf-8'))}")
     data = text.encode("utf-8")
     return parse_import_from_bytes(data, filename="paste.txt")

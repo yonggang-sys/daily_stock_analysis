@@ -18,10 +18,6 @@ _MODULE_ENV_FILE = Path(_MODULE_TEMP_DIR.name) / ".env"
 _MODULE_ENV_FILE.write_text("STOCK_LIST=600519,000001\n", encoding="utf-8")
 os.environ["ENV_FILE"] = str(_MODULE_ENV_FILE)
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 try:
     from api.app import create_app
     from api.v1.endpoints import analysis as analysis_endpoint_module
@@ -1439,7 +1435,13 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         with patch("src.config.get_config", return_value=SimpleNamespace()), \
              patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline_instance), \
              patch.object(AnalysisService, "_build_analysis_response", return_value={"stock_code": "600519"}):
-            result = AnalysisService.analyze_stock(service, "600519", report_type="full", query_id="q1")
+            result = AnalysisService.analyze_stock(
+                service,
+                "600519",
+                report_type="full",
+                query_id="q1",
+                force_refresh=True,
+            )
 
         self.assertEqual(result, {"stock_code": "600519"})
         self.assertEqual(
@@ -1447,6 +1449,7 @@ class AnalysisApiContractTestCase(unittest.TestCase):
             ReportType.FULL,
 
         )
+        self.assertTrue(pipeline_instance.process_single_stock.call_args.kwargs["force_refresh"])
 
     def test_analysis_service_passes_request_skills_to_pipeline(self) -> None:
         service = object.__new__(AnalysisService)
@@ -4812,7 +4815,7 @@ class BatchTaskQueueContractTestCase(unittest.TestCase):
 
 
 class ImageStockExtractorContractTestCase(unittest.TestCase):
-    def test_litellm_completion_patch_target_remains_available(self) -> None:
+    def test_dispatch_completion_patch_target_remains_available(self) -> None:
         cfg = SimpleNamespace(
             vision_model="",
             openai_vision_model=None,
@@ -4833,7 +4836,7 @@ class ImageStockExtractorContractTestCase(unittest.TestCase):
         response.choices = [choice]
 
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion", return_value=response) as mock_completion:
+             patch("src.services.image_stock_extractor.dispatch_completion", return_value=response) as mock_completion:
             result = _call_litellm_vision("base64data", "image/jpeg")
 
         self.assertEqual(result, '["600519"]')

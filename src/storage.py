@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 存储层
 """
 
 import atexit
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import hashlib
 import json
@@ -36,6 +37,7 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     CheckConstraint,
+    case,
     Text,
     text,
     select,
@@ -58,7 +60,9 @@ from sqlalchemy.orm import (
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from src.agent.provider_trace import PROVIDER_TRACE_RETENTION_LIMIT
+from src.agent.tools.execution import TOOL_CANCEL_EVENT, is_tool_cancellation_requested
 from src.config import get_config
+from src.core.stock_execution_context import get_current_stock_cancellation, is_current_stock_cancelled
 from src.schemas.decision_profile import extract_legacy_decision_profile
 from src.utils.sniper_points import extract_sniper_points, parse_sniper_value
 
@@ -67,6 +71,9 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
+# 按日历史快照：代表报告在聚合与点查之间被并发删除时，对该 raw code 重新聚合的
+# 最大次数（OR-COR-afa444c6）
+_DAILY_SNAPSHOT_REREAD_ATTEMPTS = 3
 
 # SQLAlchemy ORM 基类
 Base = declarative_base()
@@ -401,6 +408,17 @@ class AnalysisHistory(Base):
         }
 
 
+class MarketSentimentSnapshot(Base):
+    """One immutable A-share closing sentiment snapshot per trading session."""
+
+    __tablename__ = "market_sentiment_snapshots"
+
+    market = Column(String(16), primary_key=True)
+    trade_date = Column(Date, primary_key=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 
@@ -584,10 +602,18 @@ class PortfolioCashLedger(Base):
     amount = Column(Float, nullable=False)
     currency = Column(String(8), nullable=False, default='CNY')
     note = Column(String(255))
+    source_uid = Column(String(128))
     created_at = Column(DateTime, default=datetime.now, index=True)
 
     __table_args__ = (
         Index('ix_portfolio_cash_account_date', 'account_id', 'event_date'),
+        Index(
+            'ix_portfolio_cash_source_uid',
+            'account_id',
+            'source_uid',
+            unique=True,
+            sqlite_where=text('source_uid IS NOT NULL'),
+        ),
     )
 
 
@@ -1365,7 +1391,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 return instance
 
             logger.info(
-                "DatabaseManager 检测到不同的 db_url，切换绑定: %r -> %r",
+                "DatabaseManager detected different db_url, switching binding: %r -> %r",
                 getattr(instance, '_db_url', None),
                 requested_db_url,
             )
@@ -1455,13 +1481,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_portfolio_cash_source_uid()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
 
             self._initialized = True
-            logger.info(f"数据库初始化完成: {db_url}")
+            logger.info(f"Database initialization completed: {db_url}")
 
             # 注册退出钩子，确保程序退出时关闭数据库连接
             atexit.register(DatabaseManager._cleanup_engine, self._engine)
@@ -1471,7 +1498,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if created_engine is not None:
                     created_engine.dispose()
             except Exception as cleanup_exc:
-                logger.warning("数据库初始化失败后的引擎清理也失败: %s", cleanup_exc)
+                logger.warning(
+                    "Engine cleanup after database initialization failure also failed: %s",
+                    cleanup_exc,
+                )
             self._engine = None
             self._SessionLocal = None
             if not is_candidate:
@@ -1780,6 +1810,74 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             stats["invalid_profile_count"],
             stats["skipped_existing_profile_count"],
         )
+
+    def _ensure_portfolio_cash_source_uid(self) -> None:
+        """Self-healing migration: add ``source_uid`` to portfolio_cash_ledger.
+
+        Enables idempotent broker-sync imports (e.g. IBKR Flex deposits) by
+        carrying the broker's stable transaction id on cash events, mirroring
+        the existing ``trade_uid`` dedup on trades. A partial UNIQUE index on
+        ``(account_id, source_uid)`` makes the dedup atomic, so concurrent syncs
+        cannot double-record the same deposit.
+        """
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(
+                    PortfolioCashLedger.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.error(
+                "[PortfolioCashLedger] failed to inspect source_uid column; "
+                "migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+        if "source_uid" not in existing:
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {PortfolioCashLedger.__tablename__} "
+                        "ADD COLUMN source_uid VARCHAR(128)"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, "source_uid"):
+                    raise
+
+        # Replace the plain index with a partial UNIQUE index, so a concurrent
+        # insert cannot pass the pre-insert existence check. Skip all DDL when
+        # the correct unique index is already in place (the common case on every
+        # later startup), and only rebuild an older non-unique index once.
+        try:
+            indexes = {
+                index["name"]: index
+                for index in inspect(self._engine).get_indexes(
+                    PortfolioCashLedger.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.error(
+                "[PortfolioCashLedger] failed to inspect source_uid index; "
+                "migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+        existing_index = indexes.get("ix_portfolio_cash_source_uid")
+        if existing_index is not None and existing_index.get("unique"):
+            return
+
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DROP INDEX IF EXISTS ix_portfolio_cash_source_uid"
+            )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_portfolio_cash_source_uid "
+                f"ON {PortfolioCashLedger.__tablename__} (account_id, source_uid) "
+                "WHERE source_uid IS NOT NULL"
+            )
 
     def _ensure_stock_daily_canonical_id(self) -> None:
         """Self-healing migration: add + backfill the ``canonical_id`` column.
@@ -2299,7 +2397,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 for column in inspect(self._engine).get_columns(IntelligenceItem.__tablename__)
             }
         except Exception as exc:
-            logger.warning("资讯池 scope_value 回填检查失败，已跳过: %s", exc)
+            logger.warning("Intelligence pool scope_value backfill check failed; skipped: %s", exc)
             return
         if "scope_value" not in existing:
             return
@@ -2312,7 +2410,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     (INTELLIGENCE_ITEM_NULL_SCOPE_VALUE,),
                 )
         except Exception as exc:
-            logger.warning("资讯池 scope_value 回填失败，已跳过: %s", exc)
+            logger.warning("Intelligence pool scope_value backfill failed; skipped: %s", exc)
 
     @classmethod
     def get_instance(cls) -> 'DatabaseManager':
@@ -2345,9 +2443,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         try:
             if engine is not None:
                 engine.dispose()
-                logger.debug("数据库引擎已清理")
+                logger.debug("Database engine disposed")
         except Exception as e:
-            logger.warning(f"清理数据库引擎时出错: {e}")
+            logger.warning(f"Error disposing database engine: {e}")
 
     def _install_sqlite_pragma_handler(self) -> None:
         """为 SQLite 连接安装竞争保护参数。"""
@@ -2362,7 +2460,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if self._sqlite_file_db and self._sqlite_wal_enabled:
                     cursor.execute("PRAGMA journal_mode=WAL")
             except Exception as exc:
-                logger.warning("初始化 SQLite PRAGMA 失败: %s", exc)
+                logger.warning("Failed to initialize SQLite PRAGMA: %s", exc)
             finally:
                 cursor.close()
 
@@ -2374,22 +2472,37 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self,
         operation_name: str,
         write_operation: Callable[[Session], T],
+        *,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> T:
         max_retries = self._sqlite_write_retry_max if self._is_sqlite_engine else 0
 
+        def check_cancelled() -> None:
+            if is_cancelled is not None and is_cancelled():
+                raise CancelledError(operation_name)
+
         for attempt in range(max_retries + 1):
+            check_cancelled()
             session = self.get_session()
             try:
                 if self._is_sqlite_engine:
                     # Acquire the SQLite writer lock before any reads inside
                     # `write_operation()` so pre-write existence checks and the
                     # later upsert share one consistent write window.
-                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    # For cancellable writes, also acquire any reader-blocked
+                    # lock here so COMMIT cannot wait and publish stale data.
+                    begin = "BEGIN EXCLUSIVE" if is_cancelled is not None else "BEGIN IMMEDIATE"
+                    session.connection().exec_driver_sql(begin)
+                check_cancelled()
                 result = write_operation(session)
+                if is_cancelled is not None:
+                    session.flush()
+                    check_cancelled()
                 session.commit()
                 return result
             except OperationalError as exc:
                 session.rollback()
+                check_cancelled()
                 if (
                     self._is_sqlite_engine
                     and self._is_sqlite_locked_error(exc)
@@ -2397,7 +2510,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ):
                     delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
                     logger.warning(
-                        "SQLite 写入锁冲突，准备重试: %s (%s/%s, %.2fs)",
+                        "SQLite write lock conflict, retrying: %s (%s/%s, %.2fs)",
                         operation_name,
                         attempt + 1,
                         max_retries,
@@ -2649,18 +2762,26 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         session.flush()
                     local_saved_count += 1
                 except IntegrityError:
-                    logger.debug("新闻情报重复（已跳过）: %s %s", code, url_key)
+                    logger.debug("Duplicate news intelligence (skipped): %s %s", code, url_key)
 
             return local_saved_count
 
         try:
+            is_cancelled = None
+            if TOOL_CANCEL_EVENT.get() is not None:
+                is_cancelled = lambda: is_tool_cancellation_requested() or is_current_stock_cancelled()
+            elif get_current_stock_cancellation() is not None:
+                is_cancelled = is_current_stock_cancelled
             saved_count = self._run_write_transaction(
                 f"save_news_intel[{code}]",
                 _write,
+                is_cancelled=is_cancelled,
             )
-            logger.info(f"保存新闻情报成功: {code}, 新增 {saved_count} 条")
+            logger.info(f"Saved news intelligence: {code}, added {saved_count} record(s)")
+        except CancelledError:
+            return 0
         except Exception as e:
-            logger.error(f"保存新闻情报失败: {e}")
+            logger.error(f"Failed to save news intelligence: {e}")
             raise
 
         return saved_count
@@ -2697,7 +2818,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as e:
             logger.debug(
-                "基本面快照写入失败（fail-open）: query_id=%s code=%s err=%s",
+                "Fundamental snapshot write failed (fail-open): query_id=%s code=%s err=%s",
                 query_id,
                 code,
                 e,
@@ -2732,7 +2853,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ).scalar_one_or_none()
             except Exception as e:
                 logger.debug(
-                    "基本面快照读取失败（fail-open）: query_id=%s code=%s err=%s",
+                    "Fundamental snapshot read failed (fail-open): query_id=%s code=%s err=%s",
                     query_id,
                     code,
                     e,
@@ -2788,7 +2909,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as exc:
             logger.warning(
-                "选股运行历史写入失败（fail-open）: run_id=%s err=%s",
+                "Screening run history write failed (fail-open): run_id=%s err=%s",
                 run_id,
                 exc,
             )
@@ -3012,9 +3133,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return self._run_write_transaction(
                 f"save_analysis_history[{result.code}]",
                 _write,
+                is_cancelled=is_current_stock_cancelled if get_current_stock_cancellation() is not None else None,
             )
+        except CancelledError:
+            return 0
         except Exception as e:
-            logger.error(f"保存分析历史失败: {e}")
+            logger.error(f"Failed to save analysis history: {e}")
             return 0
 
     def update_analysis_history_diagnostics(
@@ -3089,7 +3213,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as e:
             logger.warning(
-                "更新分析历史诊断快照失败（fail-open）: query_id=%s code=%s err=%s",
+                "Failed to update analysis history diagnostic snapshot "
+                "(fail-open): query_id=%s code=%s err=%s",
                 query_id,
                 code,
                 e,
@@ -3423,6 +3548,118 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             return list(results)
 
+    def get_daily_history_snapshot(
+        self,
+        day_start: datetime,
+        day_end: datetime,
+    ) -> Tuple[List[Tuple[AnalysisHistory, int]], Dict[str, int]]:
+        """
+        单次读取当日与全局两个聚合快照（issue #1661，OR-COR-afa444c6）。
+
+        返回 ``([([AnalysisHistory, 当日份数], ...), ...], {raw code: 全局最新 id})``：
+        前者为窗口 ``[day_start, day_end)`` 内每股（raw code 维度）最新一条分析及
+        其当日份数；后者为每股全局最新一条分析的主键 ID（供服务层判断 is_latest）。
+
+        当日聚合与全局聚合以条件聚合放进同一条 SELECT（SQLite 读自动提交语义下
+        两次独立查询可能读到不同快照：其间提交的新报告会产生「当日列表给旧记录
+        + 时效标记按新记录」的撕裂组合）。排除谓词 code=MARKET 与
+        report_type=market_review；当日行按 (created_at desc, id desc) 排序。
+
+        代表报告实体仍需按主键点查，与聚合不在同一个读快照：若某 raw code 的
+        当日最新一份在两条 SELECT 之间被并发删除，则全量重新聚合（最多
+        ``_DAILY_SNAPSHOT_REREAD_ATTEMPTS`` 次；别名组其余成员的 day_count 也在
+        同一删除窗口内失效，只重查缺失代码会保留过期份数），退回为当日次新一份，
+        而不是把整只股票从当日列表里漏掉（OR-COR-afa444c6）。
+        """
+        in_day = and_(
+            AnalysisHistory.created_at >= day_start,
+            AnalysisHistory.created_at < day_end,
+        )
+        day_max_id_expr = case((in_day, AnalysisHistory.id), else_=None)
+        day_count_expr = case((in_day, 1), else_=0)
+        snapshot_query = (
+            select(
+                AnalysisHistory.code,
+                func.max(day_max_id_expr).label("day_max_id"),
+                func.sum(day_count_expr).label("day_count"),
+                func.max(AnalysisHistory.id).label("global_max_id"),
+            )
+            .where(
+                and_(
+                    AnalysisHistory.code != "MARKET",
+                    or_(
+                        AnalysisHistory.report_type.is_(None),
+                        AnalysisHistory.report_type != "market_review",
+                    ),
+                )
+            )
+            .group_by(AnalysisHistory.code)
+        )
+
+        def _resolve_day_rows(
+            reader: Session, rows: List[Any]
+        ) -> Tuple[Dict[int, AnalysisHistory], List[str]]:
+            """按主键点查 ``rows`` 聚合出的当日代表行。
+
+            返回 ``({id: record}, 代表行已不存在的 raw code 列表)``。默认 SQLite 连接
+            的两次读取没有共同快照：聚合与点查之间，代表报告可能已被并发请求经
+            按记录 ID 删除接口删掉（OR-COR-afa444c6）。
+            """
+            wanted_ids = sorted({
+                int(row.day_max_id) for row in rows if row.day_max_id is not None
+            })
+            found: Dict[int, AnalysisHistory] = {}
+            if wanted_ids:
+                for record in reader.execute(
+                    select(AnalysisHistory).where(AnalysisHistory.id.in_(wanted_ids))
+                ).scalars().all():
+                    found[int(record.id)] = record
+            missing = sorted({
+                str(row.code)
+                for row in rows
+                if row.day_max_id is not None and int(row.day_max_id) not in found
+            })
+            return found, missing
+
+        with self.get_session() as session:
+            aggregated = session.execute(snapshot_query).all()
+            day_rows, missing_codes = _resolve_day_rows(session, aggregated)
+
+            # 代表行被并发删除时不得跳过整只股票（OR-COR-afa444c6）：当天可能仍有
+            # 更早的报告，应退回为该 raw code 的当日次新一份。别名归组（
+            # 002460/002460.SZ 合并为一行）是服务层口径，存储层无从只重查「受影响
+            # 的别名组」；且同一删除窗口可能同时命中一个别名的代表行与另一别名的
+            # 更早报告——仅重查 missing_codes 会保留未缺失别名的过期 day_count，
+            # 合并后 analysis_count ≠ 实际剩余份数。故任一代表行缺失即对全量重新
+            # 聚合，一次性拿到删除后视图的代表行、当日份数与全局最新 id（与事后
+            # 重查一致）；有界重试，避免删除持续发生时无限循环。
+            rereads = 0
+            while missing_codes and rereads < _DAILY_SNAPSHOT_REREAD_ATTEMPTS:
+                rereads += 1
+                aggregated = session.execute(snapshot_query).all()
+                day_rows, missing_codes = _resolve_day_rows(session, aggregated)
+
+            daily: List[Tuple[AnalysisHistory, int]] = []
+            global_latest: Dict[str, int] = {}
+            for row in aggregated:
+                if not row.code:
+                    continue
+                global_latest[str(row.code)] = int(row.global_max_id)
+                if row.day_max_id is None:
+                    continue
+                record = day_rows.get(int(row.day_max_id))
+                if record is not None:
+                    daily.append((record, int(row.day_count or 0)))
+
+            daily.sort(
+                key=lambda item: (
+                    getattr(item[0], "created_at", None) or datetime.min,
+                    int(getattr(item[0], "id", 0) or 0),
+                ),
+                reverse=True,
+            )
+            return daily, global_latest
+
     def get_latest_analysis_by_query_id(
         self,
         query_id: str,
@@ -3522,7 +3759,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             本次实际新增的记录数（不含更新）
         """
         if df is None or df.empty:
-            logger.warning(f"保存数据为空，跳过 {code}")
+            logger.warning(f"Empty data to save, skipping {code}")
             return 0
 
         # D1: canonical_id=None → derive via the Phase 1 parser; on failure
@@ -3673,10 +3910,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 f"save_daily_data[{code}]",
                 _write,
             )
-            logger.info(f"保存 {code} 数据成功，新增 {saved_count} 条")
+            logger.info(f"Saved daily data for {code}: added {saved_count} record(s)")
             return saved_count
         except Exception as e:
-            logger.error(f"保存 {code} 数据失败: {e}")
+            logger.error(f"Failed to save daily data for {code}: {e}")
             raise
     
     def get_analysis_context(
@@ -3707,7 +3944,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         recent_data = self.get_latest_data(code, days=2)
         
         if not recent_data:
-            logger.warning(f"未找到 {code} 的数据")
+            logger.warning(f"No data found for {code}")
             return None
         
         today_data = recent_data[0]

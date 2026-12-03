@@ -21,11 +21,6 @@ from unittest.mock import MagicMock, patch
 
 from sqlalchemy import event
 
-# Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 try:
     from fastapi.testclient import TestClient
@@ -52,6 +47,14 @@ from src.analyzer import AnalysisResult
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
 from src.services.history_service import HistoryService
 import src.auth as auth
+
+
+def test_history_lookup_matches_both_class_share_spellings():
+    for code in ("BRK-B", "BRK.B"):
+        db = MagicMock()
+        db.get_analysis_history_paginated.return_value = ([], 0)
+        HistoryService(db).get_history_list(stock_code=code)
+        assert set(db.get_analysis_history_paginated.call_args.kwargs["code"]) == {"BRK-B", "BRK.B"}
 
 
 class TestHistoryCsiCandidateConvergence(unittest.TestCase):

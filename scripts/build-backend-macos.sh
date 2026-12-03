@@ -39,7 +39,10 @@ if ! "${PYTHON_BIN}" -m PyInstaller --version >/dev/null 2>&1; then
 fi
 
 log "Installing backend dependencies..."
-"${PYTHON_BIN}" -m pip install -r "${ROOT_DIR}/requirements.txt"
+if ! "${PYTHON_BIN}" -m pip install -r "${ROOT_DIR}/requirements.txt"; then
+  log "Backend dependency installation failed. Retrying without the pip cache."
+  "${PYTHON_BIN}" -m pip install --no-cache-dir -r "${ROOT_DIR}/requirements.txt"
+fi
 
 log "Checking python-multipart availability..."
 "${PYTHON_BIN}" -c "import multipart, multipart.multipart"
@@ -50,8 +53,8 @@ log "Checking built-in screening engine availability..."
 log "Checking Futu SDK availability..."
 "${PYTHON_BIN}" -c "import futu"
 
-log "Checking orjson availability..."
-"${PYTHON_BIN}" -c "import orjson"
+log "Checking fin_primitives availability..."
+"${PYTHON_BIN}" -c "import fin_primitives"
 
 log "Checking MiniRacer JavaScript runtime..."
 "${PYTHON_BIN}" -c "from py_mini_racer import MiniRacer; assert MiniRacer().eval('1 + 1') == 2"
@@ -73,6 +76,7 @@ hidden_imports=(
   "multipart"
   "multipart.multipart"
   "json_repair"
+  # Transitive runtime dependency of tavily-python (Issue #537)
   "tiktoken"
   "tiktoken_ext"
   "tiktoken_ext.openai_public"
@@ -101,7 +105,7 @@ hidden_imports=(
   "src.services.screening_service"
   "src.services.screening"
   "src.services.screening.pipeline"
-  "orjson"
+  "fin_primitives"
   "uvicorn.logging"
   "uvicorn.loops"
   "uvicorn.loops.auto"
@@ -120,10 +124,12 @@ for module in "${hidden_imports[@]}"; do
 done
 
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "src/assets/share_image:src/assets/share_image" --collect-data litellm --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "src/assets/share_image:src/assets/share_image" --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
 cmd+=("--collect-all" "src.services.screening")
 cmd+=("--collect-all" "futu")
 cmd+=("--collect-all" "py_mini_racer")
+cmd+=("--collect-all" "fin_primitives")
+cmd+=("--exclude-module" "litellm" "--exclude-module" "openai" "--exclude-module" "orjson")
 cmd+=("--add-data" "src/services/screening/strategies:src/services/screening/strategies")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
@@ -135,8 +141,9 @@ cp -R "${ROOT_DIR}/dist/stock_analysis" "${ROOT_DIR}/dist/backend/stock_analysis
 
 packaged_root="${ROOT_DIR}/dist/backend/stock_analysis"
 
-log "Removing invalid signatures before the packaged backend is executed..."
+log "Normalizing macOS ad-hoc signatures before the packaged backend is executed..."
 bash "${SCRIPT_DIR}/macos-signature-audit.sh" normalize "${packaged_root}"
+bash "${SCRIPT_DIR}/macos-signature-audit.sh" check "${packaged_root}"
 
 log "Verifying packaged runtime imports..."
 packaged_entry="${packaged_root}/stock_analysis"
@@ -152,7 +159,7 @@ if ! "${packaged_entry}" --help >/tmp/dsa-packaged-help.log 2>&1; then
   exit 1
 fi
 
-for module in src.services.screening.pipeline futu orjson py_mini_racer; do
+for module in src.services.screening.pipeline futu py_mini_racer; do
   if DSA_PACKAGED_IMPORT_PROBE="${module}" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
     cat /tmp/dsa-packaged-import.log
   else
@@ -171,6 +178,92 @@ else
   cat /tmp/dsa-packaged-import.log
   exit 1
 fi
+
+if DSA_PACKAGED_IMPORT_PROBE="fin_primitives" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
+  cat /tmp/dsa-packaged-import.log
+else
+  echo "ERROR: packaged backend artifact cannot import fin_primitives."
+  cat /tmp/dsa-packaged-import.log
+  exit 1
+fi
+
+log "Verifying packaged SQLite WAL backup helper..."
+wal_smoke_dir="$(mktemp -d "${TMPDIR:-/tmp}/dsa-wal-smoke.XXXXXX")"
+if ! "${PYTHON_BIN}" - "${wal_smoke_dir}/src.db" "${wal_smoke_dir}/empty.db" <<'PY'
+import os, shutil, sqlite3, sys
+src_db, empty_db = sys.argv[1], sys.argv[2]
+raw_db = src_db + ".seed"
+conn = sqlite3.connect(raw_db)
+try:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn.execute("INSERT INTO items VALUES ('600519', 'base')")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.execute("INSERT INTO items VALUES ('000001', 'wal-only')")
+    conn.commit()
+    wal_path = raw_db + "-wal"
+    if not os.path.exists(wal_path) or os.path.getsize(wal_path) <= 0:
+        raise RuntimeError("Expected non-empty WAL file for smoke fixture")
+    shutil.copyfile(raw_db, src_db)
+    shutil.copyfile(wal_path, src_db + "-wal")
+finally:
+    conn.close()
+conn2 = sqlite3.connect(empty_db)
+try:
+    conn2.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn2.commit()
+finally:
+    conn2.close()
+PY
+then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: failed to create macOS SQLite WAL smoke fixture."
+  exit 1
+fi
+
+if ! DSA_SQLITE_BACKUP_HELPER=1 \
+  DSA_SQLITE_BACKUP_SRC="${wal_smoke_dir}/src.db" \
+  DSA_SQLITE_BACKUP_DST="${wal_smoke_dir}/dst.db" \
+  DSA_SQLITE_BACKUP_READONLY=0 \
+  "${packaged_entry}" --dsa-internal-sqlite-helper >/tmp/dsa-packaged-wal-helper.log 2>&1; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite WAL backup helper failed."
+  cat /tmp/dsa-packaged-wal-helper.log
+  exit 1
+fi
+
+empty_out="$(DSA_SQLITE_EMPTY_CHECK_HELPER=1 DSA_SQLITE_CHECK_DB="${wal_smoke_dir}/empty.db" "${packaged_entry}" --dsa-internal-sqlite-helper 2>&1)"
+if [[ "${empty_out}" != "DSA_SQLITE_EMPTY_CHECK_OK:empty" ]]; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite empty-check helper failed on empty DB: ${empty_out}"
+  exit 1
+fi
+non_empty_rc=0
+non_empty_out="$(DSA_SQLITE_EMPTY_CHECK_HELPER=1 DSA_SQLITE_CHECK_DB="${wal_smoke_dir}/dst.db" "${packaged_entry}" --dsa-internal-sqlite-helper 2>&1)" || non_empty_rc=$?
+if [[ "${non_empty_rc}" -ne 10 || "${non_empty_out}" != "DSA_SQLITE_EMPTY_CHECK_OK:non_empty" ]]; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite empty-check helper expected rc=10/non_empty, got rc=${non_empty_rc} out=${non_empty_out}"
+  exit 1
+fi
+
+if ! "${PYTHON_BIN}" - "${wal_smoke_dir}/dst.db" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    rows = conn.execute("SELECT code, note FROM items ORDER BY code").fetchall()
+    assert rows == [("000001", "wal-only"), ("600519", "base")], f"unexpected rows: {rows}"
+finally:
+    conn.close()
+PY
+then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite WAL backup helper output verification failed."
+  exit 1
+fi
+rm -rf "${wal_smoke_dir}"
 
 log "Verifying packaged AkShare calendar data..."
 packaged_akshare_calendar="${packaged_root}/_internal/akshare/file_fold/calendar.json"

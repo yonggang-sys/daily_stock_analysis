@@ -61,9 +61,9 @@ if (-not (Test-PythonCode -Python $pythonBin -Code "import futu")) {
   throw 'futu is not importable after installing requirements.'
 }
 
-Write-Host 'Checking orjson availability...'
-if (-not (Test-PythonCode -Python $pythonBin -Code "import orjson")) {
-  throw 'orjson is not importable after installing requirements.'
+Write-Host 'Checking fin_primitives availability...'
+if (-not (Test-PythonCode -Python $pythonBin -Code "import fin_primitives")) {
+  throw 'fin_primitives is not importable after installing requirements.'
 }
 
 Write-Host 'Checking MiniRacer JavaScript runtime...'
@@ -88,7 +88,8 @@ $hiddenImports = @(
   'multipart',
   'multipart.multipart',
   'json_repair',
-  'orjson',
+  'fin_primitives',
+  # Transitive runtime dependency of tavily-python (Issue #537)
   'tiktoken',
   'tiktoken_ext',
   'tiktoken_ext.openai_public',
@@ -141,13 +142,16 @@ $pyInstallerArgs = @(
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
   '--add-data', 'src/assets/share_image;src/assets/share_image',
-  '--collect-data', 'litellm',
   '--collect-data', 'tiktoken',
   '--collect-data', 'akshare',
   '--collect-data', 'fxmacrodata_public',
   '--collect-all', 'py_mini_racer',
+  '--collect-all', 'fin_primitives',
   '--collect-all', 'src.services.screening',
-  '--collect-all', 'futu'
+  '--collect-all', 'futu',
+  '--exclude-module', 'litellm',
+  '--exclude-module', 'openai',
+  '--exclude-module', 'orjson'
 )
 $pyInstallerArgs += $hiddenImportArgs
 $pyInstallerArgs += 'main.py'
@@ -171,7 +175,7 @@ if (-not (Test-Path $packagedEntry)) {
 }
 $previousProbe = $env:DSA_PACKAGED_IMPORT_PROBE
 try {
-  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory')) {
+  foreach ($module in @('src.services.screening.pipeline', 'futu', 'py_mini_racer', 'src.agent.factory', 'fin_primitives')) {
     $env:DSA_PACKAGED_IMPORT_PROBE = $module
     $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru -WindowStyle Hidden
     if ($probeProcess.ExitCode -ne 0) {
@@ -184,6 +188,87 @@ try {
   } else {
     $env:DSA_PACKAGED_IMPORT_PROBE = $previousProbe
   }
+}
+
+Write-Host 'Verifying packaged SQLite WAL backup helper...'
+$walSmokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("dsa-wal-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $walSmokeRoot -Force | Out-Null
+try {
+  $srcWalDb = Join-Path $walSmokeRoot 'src.db'
+  $dstWalDb = Join-Path $walSmokeRoot 'dst.db'
+  $emptyDb = Join-Path $walSmokeRoot 'empty.db'
+  $seedScript = Join-Path $walSmokeRoot 'seed_wal.py'
+  $verifyScript = Join-Path $walSmokeRoot 'verify_wal.py'
+  @'
+import os, shutil, sqlite3, sys
+src_db, empty_db = sys.argv[1], sys.argv[2]
+raw_db = src_db + ".seed"
+conn = sqlite3.connect(raw_db)
+try:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn.execute("INSERT INTO items VALUES ('600519', 'base')")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.execute("INSERT INTO items VALUES ('000001', 'wal-only')")
+    conn.commit()
+    wal_path = raw_db + "-wal"
+    if not os.path.exists(wal_path) or os.path.getsize(wal_path) <= 0:
+        raise RuntimeError("Expected non-empty WAL file for smoke fixture")
+    shutil.copyfile(raw_db, src_db)
+    shutil.copyfile(wal_path, src_db + "-wal")
+finally:
+    conn.close()
+conn2 = sqlite3.connect(empty_db)
+try:
+    conn2.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn2.commit()
+finally:
+    conn2.close()
+'@ | Set-Content -Path $seedScript -Encoding UTF8
+  & $pythonBin $seedScript $srcWalDb $emptyDb
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to create SQLite WAL smoke fixture."
+  }
+  $env:DSA_SQLITE_BACKUP_HELPER = '1'
+  $env:DSA_SQLITE_BACKUP_SRC = $srcWalDb
+  $env:DSA_SQLITE_BACKUP_DST = $dstWalDb
+  $env:DSA_SQLITE_BACKUP_READONLY = '0'
+  $helperProc = Start-Process -FilePath $packagedEntry -ArgumentList '--dsa-internal-sqlite-helper' -Wait -PassThru -WindowStyle Hidden
+  Remove-Item Env:DSA_SQLITE_BACKUP_HELPER, Env:DSA_SQLITE_BACKUP_SRC, Env:DSA_SQLITE_BACKUP_DST, Env:DSA_SQLITE_BACKUP_READONLY -ErrorAction SilentlyContinue
+  if ($helperProc.ExitCode -ne 0) {
+    throw "Packaged SQLite backup helper failed with exit code $($helperProc.ExitCode)."
+  }
+  $env:DSA_SQLITE_EMPTY_CHECK_HELPER = '1'
+  $env:DSA_SQLITE_CHECK_DB = $emptyDb
+  $emptyProc = Start-Process -FilePath $packagedEntry -ArgumentList '--dsa-internal-sqlite-helper' -Wait -PassThru -WindowStyle Hidden
+  if ($emptyProc.ExitCode -ne 0) {
+    Remove-Item Env:DSA_SQLITE_EMPTY_CHECK_HELPER, Env:DSA_SQLITE_CHECK_DB -ErrorAction SilentlyContinue
+    throw "Packaged SQLite empty-check helper failed on empty DB with exit code $($emptyProc.ExitCode)."
+  }
+  $env:DSA_SQLITE_CHECK_DB = $dstWalDb
+  $nonEmptyProc = Start-Process -FilePath $packagedEntry -ArgumentList '--dsa-internal-sqlite-helper' -Wait -PassThru -WindowStyle Hidden
+  Remove-Item Env:DSA_SQLITE_EMPTY_CHECK_HELPER, Env:DSA_SQLITE_CHECK_DB -ErrorAction SilentlyContinue
+  if ($nonEmptyProc.ExitCode -ne 10) {
+    throw "Packaged SQLite empty-check helper expected exit code 10 on non-empty DB, got $($nonEmptyProc.ExitCode)."
+  }
+  @'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    rows = conn.execute("SELECT code, note FROM items ORDER BY code").fetchall()
+    assert rows == [("000001", "wal-only"), ("600519", "base")], f"unexpected rows: {rows}"
+finally:
+    conn.close()
+'@ | Set-Content -Path $verifyScript -Encoding UTF8
+  & $pythonBin $verifyScript $dstWalDb
+  if ($LASTEXITCODE -ne 0) {
+    throw "Packaged SQLite backup helper output verification failed."
+  }
+} finally {
+  Remove-Item -Path $walSmokeRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host 'Verifying packaged AkShare calendar data...'

@@ -13,12 +13,14 @@ A股自选股智能分析系统 - 核心分析流水线
 
 import logging
 import inspect
+import math
+import re
 import threading
 import time
 from pathlib import Path
 import uuid
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Tuple, Callable
@@ -37,6 +39,7 @@ from src.analyzer import (
     normalize_chip_structure_availability,
     populate_decision_action_fields,
     stabilize_decision_with_structure,
+    validate_sniper_price_sanity,
 )
 from src.notification import NotificationService, NotificationChannel
 from src.schemas.decision_action import normalize_decision_action
@@ -54,6 +57,7 @@ from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+from src.agent.agents.base_agent import coerce_finite_float
 from src.agent.final_explanation import (
     PipelineActionAdjustment,
     build_pipeline_final_explanation,
@@ -72,6 +76,9 @@ from src.services.daily_market_context import (
     DailyMarketContextService,
     format_daily_market_context_prompt_section,
 )
+from src.services.cross_asset_context_service import get_default_cross_asset_context_service
+from src.cross_asset_context_prompt import format_cross_asset_context_prompt_section
+from src.schemas.cross_asset_context import CrossAssetContext
 from src.services.social_sentiment_service import SocialSentimentService
 from src.services.intelligence_service import IntelligenceService
 from src.services.market_hotspot_service import MarketHotspotService
@@ -97,6 +104,11 @@ from src.services.decision_signal_extractor import (
 )
 from src.services.stock_list_parser import AnalysisTarget, ParseStatus
 from src.services.decision_signal_summary import summarize_decision_signal
+from src.core.stock_execution_context import (
+    StockCancellationToken,
+    is_current_stock_cancelled as _is_current_stock_cancelled,
+    set_current_stock_cancellation,
+)
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
@@ -111,6 +123,171 @@ from bot.models import BotMessage
 
 
 logger = logging.getLogger(__name__)
+
+
+class _DaemonThreadStockExecutor:
+    """Bound stock work across batches, including workers still draining."""
+
+    _condition = threading.Condition()
+    _occupied: set[Future] = set()
+    _waiting: Dict["_DaemonThreadStockExecutor", None] = {}
+
+    def __init__(self, timeout_seconds: float, max_workers: int = 1):
+        self._timeout_seconds = max(0.0, float(timeout_seconds or 0.0))
+        self._max_workers = max(1, int(max_workers or 1))
+        self._queue = deque()
+        self._active: Dict[Future, StockCancellationToken] = {}
+        self._closed = False
+
+    def submit_prefetch(self, function: Callable[[str], None]) -> Optional[Future]:
+        """Skip optional prefetch when all execution slots are occupied."""
+        with self._condition:
+            if len(self._occupied) >= self._max_workers:
+                return None
+            return self.submit(function, "prefetch")
+
+    @classmethod
+    def _release_locked(cls, slot: Future) -> None:
+        cls._occupied.remove(slot)
+        for executor in tuple(cls._waiting):
+            executor._dispatch_locked()
+        cls._condition.notify_all()
+
+    def submit(self, function: Callable[..., Any], code: str, **kwargs: Any) -> Future:
+        future: Future = Future()
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("daemon stock executor has been shut down")
+            self._queue.append((function, code, kwargs, future))
+            self._waiting[self] = None
+            self._dispatch_locked()
+        return future
+
+    def wait_for_results(self, pending: set[Future]) -> set[Future]:
+        """Keep collecting running stocks while bounding any wait for a slot."""
+        idle_deadline = None
+        with self._condition:
+            while True:
+                done = {future for future in pending if future.done()}
+                if done:
+                    return done
+                if pending.intersection(self._active):
+                    idle_deadline = None
+                    self._condition.wait()
+                    continue
+                now = time.monotonic()
+                if idle_deadline is None:
+                    idle_deadline = now + self._timeout_seconds
+                remaining = idle_deadline - now
+                if remaining <= 0:
+                    logger.warning(
+                        "Batch analysis timed out waiting for an idle slot; skipping %d unstarted targets",
+                        len(pending),
+                    )
+                    for future in pending:
+                        future.set_result(None)
+                    return set()
+                self._condition.wait(timeout=remaining)
+
+    def _dispatch_locked(self) -> None:
+        while self._queue and len(self._occupied) < self._max_workers:
+            function, code, kwargs, future = self._queue.popleft()
+            if future.done():
+                continue
+            deadline = time.monotonic() + self._timeout_seconds
+            token = StockCancellationToken(deadline)
+            work_done = threading.Event()
+            self._active[future] = token
+            self._occupied.add(future)
+            try:
+                threading.Thread(
+                    target=self._watch,
+                    args=(code, future, token, work_done),
+                    name=f"stock-timeout-watch-{code}",
+                    daemon=True,
+                ).start()
+                threading.Thread(
+                    target=self._run,
+                    args=(function, code, kwargs, future, token, work_done),
+                    name=f"stock-analysis-{code}",
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                logger.exception("[%s] Failed to start stock analysis thread", code)
+                work_done.set()
+                self._active.pop(future)
+                self._occupied.remove(future)
+                future.set_result(None)
+                self._condition.notify_all()
+        if not self._queue:
+            self._waiting.pop(self, None)
+
+    def _run(self, function, code, kwargs, future, token, work_done) -> None:
+        previous = set_current_stock_cancellation(token)
+        result = None
+        try:
+            if not token.is_cancelled():
+                result = function(code, **kwargs)
+        except BaseException as exc:
+            logger.warning("[%s] Stock analysis thread terminated abnormally (%s): %s", code, type(exc).__name__, exc)
+        finally:
+            set_current_stock_cancellation(previous)
+            with self._condition:
+                work_done.set()
+                completed_in_time = not token.is_cancelled() and not future.done()
+                if completed_in_time:
+                    future.set_result(result)
+                    self._condition.notify_all()
+            # A stock that completes on time can leave abandoned calls to drain.
+            # A stock that timed out keeps its slot until all its workers exit.
+            token.join_workers(include_abandoned=not completed_in_time)
+            with self._condition:
+                if token.is_cancelled() and not future.done():
+                    # Cancellation publishes the result after subprocess cleanup.
+                    self._condition.wait_for(future.done)
+                self._active.pop(future)
+                self._release_locked(future)
+
+    def _watch(self, code, future, token, work_done) -> None:
+        work_done.wait(timeout=token.remaining_seconds())
+        with self._condition:
+            if future.done():
+                return
+            token.request_cancel()
+        logger.warning(
+            "[%s] Single-stock analysis timed out (%ss); "
+            "marked cancelled and keeping execution slot until thread exits",
+            code,
+            self._timeout_seconds,
+        )
+        self._finish_cancellation(future, token)
+
+    def _finish_cancellation(self, future: Future, token: StockCancellationToken) -> None:
+        token.cancel()
+        with self._condition:
+            if not future.done():
+                future.set_result(None)
+            self._condition.notify_all()
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        cancellations = []
+        with self._condition:
+            self._closed = True
+            if cancel_futures:
+                cancellations = list(self._active.items())
+                for _, token in cancellations:
+                    token.request_cancel()
+                for _, _, _, future in self._queue:
+                    if not future.done():
+                        future.set_result(None)
+                self._queue.clear()
+                self._waiting.pop(self, None)
+                self._condition.notify_all()
+        for future, token in cancellations:
+            self._finish_cancellation(future, token)
+        if wait:
+            with self._condition:
+                self._condition.wait_for(lambda: not self._active and not self._queue)
 
 
 # ---------------------------------------------------------------------------
@@ -138,7 +315,7 @@ def _share_image_payload(result: Any) -> Optional[Dict[str, Any]]:
     try:
         payload = to_dict()
     except Exception as exc:
-        logger.debug("构建分享图片结构化数据失败，回退 Markdown: %s", exc)
+        logger.debug("Failed to build structured payload for share image, falling back to Markdown: %s", exc)
         return None
     return payload if isinstance(payload, dict) and payload else None
 
@@ -226,13 +403,13 @@ def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
 class StockAnalysisPipeline:
     """
     股票分析主流程调度器
-    
+
     职责：
     1. 管理整个分析流程
     2. 协调数据获取、存储、搜索、分析、通知等模块
     3. 实现并发控制和异常处理
     """
-    
+
     def __init__(
         self,
         config: Optional[Config] = None,
@@ -251,7 +428,7 @@ class StockAnalysisPipeline:
     ):
         """
         初始化调度器
-        
+
         Args:
             config: 配置对象（可选，默认使用全局配置）
             max_workers: 最大并发线程数（可选，默认从配置读取）
@@ -275,7 +452,7 @@ class StockAnalysisPipeline:
             else bool(daily_market_context_enabled)
         )
         self.daily_market_context_allow_generate = daily_market_context_allow_generate
-        
+
         # 初始化各模块
         self.db = get_db()
         self.fetcher_manager = DataFetcherManager()
@@ -297,7 +474,7 @@ class StockAnalysisPipeline:
         self._concept_rankings_cache: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         self._last_local_report_path: Optional[str] = None
         self._last_local_report_error: Optional[str] = None
-        
+
         # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）
         try:
             self.search_service = SearchService(
@@ -314,26 +491,26 @@ class StockAnalysisPipeline:
                 news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
             )
         except Exception as exc:
-            logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
+            logger.warning("Search service initialization failed; running without search: %s", exc, exc_info=True)
             self.search_service = None
-        
-        logger.info(f"调度器初始化完成，最大并发数: {self.max_workers}")
-        logger.info("已启用技术分析引擎（均线/趋势/量价指标）")
+
+        logger.info(f"Pipeline initialized, max_workers: {self.max_workers}")
+        logger.info("Technical analysis engine enabled (MA/trend/volume-price indicators)")
         # 打印实时行情/筹码配置状态
         if self.config.enable_realtime_quote:
-            logger.info(f"实时行情已启用 (优先级: {self.config.realtime_source_priority})")
+            logger.info(f"Realtime quote enabled (priority: {self.config.realtime_source_priority})")
         else:
-            logger.info("实时行情已禁用，将使用历史收盘价")
+            logger.info("Realtime quote disabled; using historical closing prices")
         if self.config.enable_chip_distribution:
-            logger.info("筹码分布分析已启用")
+            logger.info("Chip distribution analysis enabled")
         else:
-            logger.info("筹码分布分析已禁用")
+            logger.info("Chip distribution analysis disabled")
         if self.search_service is None:
-            logger.warning("搜索服务未启用（初始化失败或依赖缺失）")
+            logger.warning("Search service disabled (initialization failed or missing dependencies)")
         elif self.search_service.is_available:
-            logger.info("搜索服务已启用")
+            logger.info("Search service enabled")
         else:
-            logger.warning("搜索服务未启用（未配置搜索能力）")
+            logger.warning("Search service disabled (search not configured)")
 
         # 初始化社交舆情服务（仅美股，可选）
         try:
@@ -345,7 +522,7 @@ class StockAnalysisPipeline:
                 logger.info("Social sentiment service enabled (Reddit/X/Polymarket, US stocks only)")
         except Exception as exc:
             logger.warning(
-                "社交舆情服务初始化失败，将跳过舆情分析: %s",
+                "Social sentiment service initialization failed; skipping sentiment analysis: %s",
                 exc,
                 exc_info=True,
             )
@@ -382,55 +559,77 @@ class StockAnalysisPipeline:
     ) -> Tuple[bool, Optional[str]]:
         """
         获取并保存单只股票数据
-        
+
         断点续传逻辑：
         1. 检查数据库是否已有最新可复用交易日数据
         2. 如果有且不强制刷新，则跳过网络请求
         3. 否则从数据源获取并保存
-        
+
         Args:
             code: 股票代码
             force_refresh: 是否强制刷新（忽略本地缓存）
             current_time: 本轮运行冻结的参考时间，用于统一断点续传目标交易日判断
             analysis_target: 结构化分析目标（指数目标用于推导 market=cn 与日期语义）
-            
+
         Returns:
             Tuple[是否成功, 错误信息]
         """
         stock_name = code
         try:
+            if _is_current_stock_cancelled():
+                return False, "股票分析已取消"
             # 首先获取股票名称
             stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
+            if _is_current_stock_cancelled():
+                return False, "股票分析已取消"
 
             target_date = self._resolve_resume_target_date(
                 code, current_time=current_time, analysis_target=analysis_target
             )
 
             # 断点续传检查：如果最新可复用交易日的数据已存在，则跳过
+            if get_market_for_stock(code) == "au":
+                # Never reuse legacy ASX bars fetched under a China/US identity.
+                cached_rows = self.db.get_latest_data(code, days=60)
+                if any(getattr(row, "data_source", None) != "YfinanceFetcher" for row in cached_rows):
+                    force_refresh = True
             if not force_refresh and self.db.has_today_data(code, target_date):
                 logger.info(
-                    f"{stock_name}({code}) {target_date} 数据已存在，跳过获取（断点续传）"
+                    f"{stock_name}({code}) {target_date} data already exists, skipping fetch (resume)"
                 )
                 return True, None
 
             # 从数据源获取数据
-            logger.info(f"{stock_name}({code}) 开始从数据源获取数据...")
-            df, source_name = self.fetcher_manager.get_daily_data(code, days=30)
+            if _is_current_stock_cancelled():
+                return False, "股票分析已取消"
+            logger.info(f"{stock_name}({code}) fetching data from data sources...")
+            df, source_name = self.fetcher_manager.get_daily_data(
+                code,
+                end_date=target_date.strftime("%Y-%m-%d"),
+                days=30,
+            )
 
             if df is None or df.empty:
                 return False, "获取数据为空"
 
+            df = self._filter_closed_daily_bars(df, target_date)
+            if df is None or df.empty:
+                return False, "获取数据为空"
+
+            if _is_current_stock_cancelled():
+                return False, "股票分析已取消"
+
             # 保存到数据库
             saved_count = self.db.save_daily_data(df, code, source_name)
-            logger.info(f"{stock_name}({code}) 数据保存成功（来源: {source_name}，新增 {saved_count} 条）")
+            logger.info(f"{stock_name}({code}) data saved (source: {source_name}, added {saved_count} rows)")
 
             return True, None
 
         except Exception as e:
             error_msg = f"获取/保存数据失败: {str(e)}"
-            logger.error(f"{stock_name}({code}) {error_msg}")
+            logger.error(f"{stock_name}({code}) failed to fetch/save data: {e}")
             return False, error_msg
-    
+
     def analyze_stock(
         self,
         code: str,
@@ -441,7 +640,7 @@ class StockAnalysisPipeline:
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
-        
+
         流程：
         1. 获取实时行情（量比、换手率）- 通过 DataFetcherManager 自动故障切换
         2. 获取筹码分布 - 通过 DataFetcherManager 带熔断保护
@@ -449,19 +648,21 @@ class StockAnalysisPipeline:
         4. 多维度情报搜索（最新消息+风险排查+业绩预期）
         5. 从数据库获取分析上下文
         6. 调用 AI 进行综合分析
-        
+
         Args:
             query_id: 查询链路关联 id
             code: 股票代码
             report_type: 报告类型
             current_time: 本轮运行冻结的参考时间，用于统一市场阶段上下文
             analysis_target: 结构化分析目标（指数目标用于推导 market=cn 与能力矩阵）
-            
+
         Returns:
             AnalysisResult 或 None（如果分析失败）
         """
         stock_name = code
         try:
+            if _is_current_stock_cancelled():
+                return None
             portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(portfolio_context, dict):
                 portfolio_context = None
@@ -511,6 +712,8 @@ class StockAnalysisPipeline:
             else:
                 stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
 
+            if _is_current_stock_cancelled():
+                return None
             # Step 1: 获取实时行情（量比、换手率等）- 使用统一入口，自动故障切换
             realtime_quote = None
             try:
@@ -523,35 +726,53 @@ class StockAnalysisPipeline:
                         # 兼容不同数据源的字段（有些数据源可能没有 volume_ratio）
                         volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
                         turnover_rate = getattr(realtime_quote, 'turnover_rate', None)
-                        logger.info(f"{stock_name}({code}) 实时行情: 价格={realtime_quote.price}, "
-                                  f"量比={volume_ratio}, 换手率={turnover_rate}% "
-                                  f"(来源: {realtime_quote.source.value if hasattr(realtime_quote, 'source') else 'unknown'})")
+                        source_name_rt = (
+                            realtime_quote.source.value
+                            if hasattr(realtime_quote, 'source')
+                            else 'unknown'
+                        )
+                        logger.info(
+                            f"{stock_name}({code}) realtime quote: price={realtime_quote.price}, "
+                            f"volume_ratio={volume_ratio}, turnover_rate={turnover_rate}% "
+                            f"(source: {source_name_rt})"
+                        )
                     else:
-                        logger.warning(f"{stock_name}({code}) 所有实时行情数据源均不可用，已降级为历史收盘价继续分析")
+                        logger.warning(
+                            f"{stock_name}({code}) all realtime quote sources unavailable, "
+                            "falling back to historical closing price"
+                        )
                 else:
-                    logger.info(f"{stock_name}({code}) 实时行情已禁用，使用历史收盘价继续分析")
+                    logger.info(f"{stock_name}({code}) realtime quote disabled, using historical closing price")
             except Exception as e:
-                logger.warning(f"{stock_name}({code}) 实时行情链路异常，已降级为历史收盘价继续分析: {e}")
+                logger.warning(
+                    f"{stock_name}({code}) realtime quote pipeline error, "
+                    f"falling back to historical closing price: {e}"
+                )
 
             # 如果还是没有名称，使用代码作为名称
+            log_stock_name = stock_name or code
             if not stock_name:
                 stock_name = f'股票{code}'
 
+            if _is_current_stock_cancelled():
+                return None
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
             if is_index and "chip_distribution" in INDEX_SKIP_MODULES:
-                logger.debug(f"{stock_name}({code}) 指数目标跳过筹码分布")
+                logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
                     chip_data = self.fetcher_manager.get_chip_distribution(code)
                     if chip_data:
-                        logger.info(f"{stock_name}({code}) 筹码分布: 获利比例={chip_data.profit_ratio:.1%}, "
-                                  f"90%集中度={chip_data.concentration_90:.2%}")
+                        logger.info(
+                            f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
+                            f"90%_concentration={chip_data.concentration_90:.2%}"
+                        )
                     else:
-                        logger.debug(f"{stock_name}({code}) 筹码分布获取失败或已禁用")
+                        logger.debug(f"{log_stock_name}({code}) chip distribution fetch failed or disabled")
                 except Exception as e:
-                    logger.warning(f"{stock_name}({code}) 获取筹码分布失败: {e}")
+                    logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
 
             # If agent mode is explicitly enabled, or specific agent skills are configured, use the Agent analysis pipeline.
             # NOTE: use config.agent_mode (explicit opt-in) instead of
@@ -562,15 +783,17 @@ class StockAnalysisPipeline:
             if not use_agent:
                 if self.analysis_skills:
                     use_agent = True
-                    logger.info(f"{stock_name}({code}) Auto-enabled agent mode due to request skills: {self.analysis_skills}")
+                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {self.analysis_skills}")
             if not use_agent:
                 # Auto-enable agent mode when specific skills are configured (e.g., scheduled task with strategy)
                 configured_skills = getattr(self.config, 'agent_skills', [])
                 if configured_skills and configured_skills != ['all']:
                     use_agent = True
-                    logger.info(f"{stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}")
+                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}")
 
             self._emit_progress(32, f"{stock_name}：正在聚合基本面与趋势数据")
+            if _is_current_stock_cancelled():
+                return None
 
             # Step 2.5: 基本面能力聚合（统一入口，异常降级）
             # - 失败时返回 partial/failed，不影响既有技术面/新闻链路
@@ -585,7 +808,7 @@ class StockAnalysisPipeline:
                 "corporate_events",
             }
             if is_index and INDEX_SKIP_MODULES.intersection(fundamental_modules):
-                logger.debug(f"{stock_name}({code}) 指数目标跳过基本面聚合")
+                logger.debug(f"{log_stock_name}({code}) skipping fundamental aggregation for index target")
                 fundamental_context = self.fetcher_manager.build_not_supported_fundamental_context(
                     code,
                     "index target: fundamental modules skipped",
@@ -602,11 +825,13 @@ class StockAnalysisPipeline:
                         ),
                     )
                 except Exception as e:
-                    logger.warning(f"{stock_name}({code}) 基本面聚合失败: {e}")
+                    logger.warning(f"{log_stock_name}({code}) fundamental aggregation failed: {e}")
                     fundamental_context = self.fetcher_manager.build_failed_fundamental_context(code, str(e))
 
+            if _is_current_stock_cancelled():
+                return None
             if is_index and "belong_boards" in INDEX_SKIP_MODULES:
-                logger.debug(f"{stock_name}({code}) 指数目标跳过板块归属")
+                logger.debug(f"{log_stock_name}({code}) skipping belong boards for index target")
                 if isinstance(fundamental_context, dict):
                     fundamental_context = dict(fundamental_context)
                     fundamental_context["belong_boards"] = []
@@ -625,6 +850,8 @@ class StockAnalysisPipeline:
             )
 
             # P0: write-only snapshot, fail-open, no read dependency on this table.
+            if _is_current_stock_cancelled():
+                return None
             if not is_index:
                 try:
                     self.db.save_fundamental_snapshot(
@@ -635,7 +862,7 @@ class StockAnalysisPipeline:
                         coverage=fundamental_context.get("coverage", {}),
                     )
                 except Exception as e:
-                    logger.debug(f"{stock_name}({code}) 基本面快照写入失败: {e}")
+                    logger.debug(f"{log_stock_name}({code}) failed to write fundamental snapshot: {e}")
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
@@ -654,13 +881,15 @@ class StockAnalysisPipeline:
                             df, realtime_quote, code, market=market
                         )
                     trend_result = self.trend_analyzer.analyze(df, code)
-                    logger.info(f"{stock_name}({code}) 趋势分析: {trend_result.trend_status.value}, "
-                              f"买入信号={trend_result.buy_signal.value}, 评分={trend_result.signal_score}")
+                    logger.info(
+                        f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
+                        f"buy_signal={trend_result.buy_signal.name}, score={trend_result.signal_score}"
+                    )
             except Exception as e:
-                logger.warning(f"{stock_name}({code}) 趋势分析失败: {e}", exc_info=True)
+                logger.warning(f"{log_stock_name}({code}) trend analysis failed: {e}", exc_info=True)
 
             if use_agent:
-                logger.info(f"{stock_name}({code}) 启用 Agent 模式进行分析")
+                logger.info(f"{log_stock_name}({code}) enabling Agent mode for analysis")
                 self._emit_progress(58, f"{stock_name}：正在切换 Agent 分析链路")
                 return self._analyze_with_agent(
                     code,
@@ -710,7 +939,7 @@ class StockAnalysisPipeline:
             news_result_count: Optional[int] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
             if self.search_service is not None and self.search_service.is_available:
-                logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
+                logger.info(f"{log_stock_name}({code}) starting multi-dimensional intelligence search...")
 
                 # 检索已发起：此后即使一条都没拿到，也是「执行了但零命中」而非
                 # 「未执行检索」。若停留在 None，搜索源全线失败这一最该提示的场景
@@ -721,11 +950,15 @@ class StockAnalysisPipeline:
                 # ⚠ 本处起 600 字符被上游测试取窗口断言，勿插长注释（见 Step 4 说明）。
                 # 指数目标：查询 subject 仅用注册表中文名称，不把 canonical code /
                 # 六码机器码带入查询（Story 1.5 V7）。
+                if _is_current_stock_cancelled():
+                    return None
                 intel_results = self.search_service.search_comprehensive_intel(
                     stock_code=("" if is_index else code),
                     stock_name=stock_name,
                     max_searches=2
                 )
+                if _is_current_stock_cancelled():
+                    return None
 
                 # 格式化情报报告
                 if intel_results:
@@ -734,13 +967,15 @@ class StockAnalysisPipeline:
                         len(r.results) for r in intel_results.values() if r.success
                     )
                     news_result_count = total_results
-                    logger.info(f"{stock_name}({code}) 情报搜索完成: 共 {total_results} 条结果")
-                    logger.debug(f"{stock_name}({code}) 情报搜索结果:\n{news_context}")
+                    logger.info(f"{log_stock_name}({code}) intelligence search completed: {total_results} total results")
+                    logger.debug(f"{log_stock_name}({code}) intelligence search results:\n{news_context}")
 
                     # 保存新闻情报到数据库（用于后续复盘与查询）
                     try:
                         query_context = self._build_query_context(query_id=query_id)
                         for dim_name, response in intel_results.items():
+                            if _is_current_stock_cancelled():
+                                return None
                             if response and response.success and response.results:
                                 self.db.save_news_intel(
                                     code=code,
@@ -751,24 +986,28 @@ class StockAnalysisPipeline:
                                     query_context=query_context
                                 )
                     except Exception as e:
-                        logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
+                        logger.warning(f"{log_stock_name}({code}) failed to save news intelligence: {e}")
             else:
-                logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+                logger.info(f"{log_stock_name}({code}) search service unavailable, skipping intelligence search")
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
             social_evidence_context: Optional[str] = None
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
                 try:
+                    if _is_current_stock_cancelled():
+                        return None
                     social_context = self.social_sentiment_service.get_social_context(code)
+                    if _is_current_stock_cancelled():
+                        return None
                     if social_context:
-                        logger.info(f"{stock_name}({code}) Social sentiment data retrieved")
+                        logger.info(f"{log_stock_name}({code}) Social sentiment data retrieved")
                         social_evidence_context = social_context
                         if news_context:
                             news_context = news_context + "\n\n" + social_context
                         else:
                             news_context = social_context
                 except Exception as e:
-                    logger.warning(f"{stock_name}({code}) Social sentiment fetch failed: {e}")
+                    logger.warning(f"{log_stock_name}({code}) Social sentiment fetch failed: {e}")
 
             if persisted_intelligence_context:
                 news_context = (
@@ -784,7 +1023,10 @@ class StockAnalysisPipeline:
             )
 
             if context is None:
-                logger.warning(f"{stock_name}({code}) 无法获取历史行情数据，将仅基于新闻和实时行情分析")
+                logger.warning(
+                    f"{log_stock_name}({code}) unable to get historical market data, "
+                    "analyzing from news and realtime quote only"
+                )
                 _mkt_date = get_market_now(
                     get_market_for_stock(normalize_stock_code(code))
                 ).date()
@@ -796,7 +1038,7 @@ class StockAnalysisPipeline:
                     'today': {},
                     'yesterday': {}
                 }
-            
+
             # Step 6: 增强上下文数据（添加实时行情、筹码、趋势分析结果、股票名称）
             enhanced_context = self._enhance_context(
                 context, 
@@ -814,11 +1056,20 @@ class StockAnalysisPipeline:
                 daily_market_context,
                 report_language=report_language,
             )
+            self._attach_cross_asset_context(
+                enhanced_context,
+                self._load_cross_asset_context(
+                    market,
+                    target_date=daily_market_target_date,
+                    stock_code=code,
+                ),
+                report_language=report_language,
+            )
             if portfolio_context is not None:
                 enhanced_context["portfolio_context"] = dict(portfolio_context)
             if isinstance(market_structure_context, dict):
                 enhanced_context["market_structure_context"] = market_structure_context
-            
+
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
             (
                 analysis_context_pack_summary,
@@ -857,6 +1108,8 @@ class StockAnalysisPipeline:
                 )
 
             self._emit_progress(64, f"{stock_name}：正在请求 LLM 生成报告")
+            if _is_current_stock_cancelled():
+                return None
             llm_started_at = time.monotonic()
             try:
                 record_llm_run_started(
@@ -870,6 +1123,8 @@ class StockAnalysisPipeline:
                     stream_progress_callback=_on_llm_stream,
                     analysis_context_pack_summary=analysis_context_pack_summary,
                 )
+                if _is_current_stock_cancelled():
+                    return None
                 llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
                 if result is not None:
                     # 交给展示层区分「未配置渠道」「检索零命中」和「正常命中」。
@@ -912,6 +1167,8 @@ class StockAnalysisPipeline:
 
             # Step 7.5: 填充分析时的价格信息到 result
             if result:
+                if _is_current_stock_cancelled():
+                    return None
                 self._emit_progress(94, f"{stock_name}：正在校验并整理分析结果")
                 result.query_id = query_id
                 realtime_data = enhanced_context.get('realtime', {})
@@ -959,13 +1216,22 @@ class StockAnalysisPipeline:
                     report_type=report_type.value,
                     previous_operation_advice=action_source_advice,
                 )
+                sniper_context = enhanced_context
+                if trend_result is not None:
+                    sniper_context = {**enhanced_context, "trend_result": self._safe_to_dict(trend_result)}
+                validate_sniper_price_sanity(result, sniper_context)
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
 
             # Step 8: 保存分析历史记录
+            if result and result.success and _is_current_stock_cancelled():
+                logger.warning(f"{log_stock_name}({code}) cancelled due to timeout, skipping analysis history save")
+                return None
             if result and result.success:
                 try:
+                    if _is_current_stock_cancelled():
+                        return None
                     self._emit_progress(97, f"{stock_name}：正在保存分析报告")
                     context_snapshot = self._build_context_snapshot(
                         enhanced_context=enhanced_context,
@@ -977,6 +1243,8 @@ class StockAnalysisPipeline:
                         market_phase_summary=market_phase_summary,
                     )
                     result.diagnostic_context_snapshot = context_snapshot
+                    if _is_current_stock_cancelled():
+                        return None
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -997,7 +1265,7 @@ class StockAnalysisPipeline:
                             saved_history_id if valid_saved_history_id else None
                         ),
                     )
-                    if valid_saved_history_id:
+                    if valid_saved_history_id and not _is_current_stock_cancelled():
                         self._extract_decision_signal_after_history_save(
                             result=result,
                             query_id=query_id,
@@ -1013,15 +1281,15 @@ class StockAnalysisPipeline:
                         metadata_saved=False,
                         error_message=e,
                     )
-                    logger.warning(f"{stock_name}({code}) 保存分析历史失败: {e}")
+                    logger.warning(f"{log_stock_name}({code}) failed to save analysis history: {e}")
 
             return result
 
         except Exception as e:
-            logger.error(f"{stock_name}({code}) 分析失败: {e}")
-            logger.exception(f"{stock_name}({code}) 详细错误信息:")
+            logger.error(f"{log_stock_name}({code}) analysis failed: {e}")
+            logger.exception(f"{log_stock_name}({code}) detailed error:")
             return None
-    
+
     def _enhance_context(
         self,
         context: Dict[str, Any],
@@ -1035,9 +1303,9 @@ class StockAnalysisPipeline:
     ) -> Dict[str, Any]:
         """
         增强分析上下文
-        
+
         将实时行情、筹码分布、趋势分析结果、股票名称添加到上下文中
-        
+
         Args:
             context: 原始上下文
             realtime_quote: 实时行情数据（UnifiedRealtimeQuote 或 None）
@@ -1045,13 +1313,13 @@ class StockAnalysisPipeline:
             trend_result: 趋势分析结果
             stock_name: 股票名称
             market_phase_context: 已构建的市场阶段上下文，用于标记盘中 partial bar
-            
+
         Returns:
             增强后的上下文
         """
         enhanced = context.copy()
         enhanced["report_language"] = normalize_report_language(getattr(self.config, "report_language", "zh"))
-        
+
         # 添加股票名称
         if stock_name:
             enhanced['stock_name'] = stock_name
@@ -1062,7 +1330,7 @@ class StockAnalysisPipeline:
 
         # 将运行时搜索窗口透传给 analyzer，避免与全局配置重新读取产生窗口不一致
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)
-        
+
         # 添加实时行情（兼容不同数据源的字段差异）
         if realtime_quote:
             # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
@@ -1072,6 +1340,8 @@ class StockAnalysisPipeline:
             quote_source_name = str(quote_source_name) if quote_source_name is not None else None
             enhanced['realtime'] = {
                 'name': getattr(realtime_quote, 'name', ''),
+                'currency': getattr(realtime_quote, 'currency', None),
+                'quote_type': getattr(realtime_quote, 'quote_type', None),
                 'price': getattr(realtime_quote, 'price', None),
                 'change_pct': getattr(realtime_quote, 'change_pct', None),
                 'volume_ratio': volume_ratio,
@@ -1091,7 +1361,7 @@ class StockAnalysisPipeline:
             }
             # 移除 None 值以减少上下文大小
             enhanced['realtime'] = {k: v for k, v in enhanced['realtime'].items() if v is not None}
-        
+
         # 添加筹码分布
         if chip_data:
             current_price = getattr(realtime_quote, 'price', 0) if realtime_quote else 0
@@ -1102,7 +1372,7 @@ class StockAnalysisPipeline:
                 'concentration_70': chip_data.concentration_70,
                 'chip_status': chip_data.get_chip_status(current_price or 0),
             }
-        
+
         # 添加趋势分析结果
         if trend_result:
             enhanced['trend_analysis'] = {
@@ -1111,13 +1381,21 @@ class StockAnalysisPipeline:
                 'trend_strength': trend_result.trend_strength,
                 'bias_ma5': trend_result.bias_ma5,
                 'bias_ma10': trend_result.bias_ma10,
+                'ma60': trend_result.ma60,
                 'volume_status': trend_result.volume_status.value,
+                'volume_ratio_5d': trend_result.volume_ratio_5d,
                 'volume_trend': trend_result.volume_trend,
+                'rsi_6': trend_result.rsi_6,
+                'rsi_12': trend_result.rsi_12,
+                'rsi_24': trend_result.rsi_24,
+                'rsi_status': trend_result.rsi_status.value,
                 'buy_signal': trend_result.buy_signal.value,
                 'signal_score': trend_result.signal_score,
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
+            if getattr(trend_result, 'quant_factors', None):
+                enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
@@ -1242,9 +1520,14 @@ class StockAnalysisPipeline:
                             pass
 
         # ETF/index flag for analyzer prompt (Fixes #274)
-        enhanced['is_index_etf'] = SearchService.is_index_or_etf(
-            context.get('code', ''), enhanced.get('stock_name', stock_name)
-        )
+        if get_market_for_stock(context.get('code', '')) == 'au':
+            # ASX identity comes from provider metadata, not name/ticker guesses.
+            quote_type = str(getattr(realtime_quote, 'quote_type', '') or '').upper()
+            enhanced['is_index_etf'] = quote_type in {'ETF', 'INDEX'}
+        else:
+            enhanced['is_index_etf'] = SearchService.is_index_or_etf(
+                context.get('code', ''), enhanced.get('stock_name', stock_name)
+            )
 
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
@@ -1457,8 +1740,10 @@ class StockAnalysisPipeline:
             logger.debug("[%s] Agent history: %d bars in DB, sufficient", code, len(bars))
             return
         try:
+            if _is_current_stock_cancelled():
+                return
             df, source = self.fetcher_manager.get_daily_data(code, days=min_days)
-            if df is not None and not df.empty:
+            if not _is_current_stock_cancelled() and df is not None and not df.empty:
                 self.db.save_daily_data(df, code, source)
                 logger.info("[%s] Prefetched %d rows of history for agent (source: %s)", code, len(df), source)
         except Exception as e:
@@ -1524,6 +1809,8 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            if _is_current_stock_cancelled():
+                return None
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
 
             is_index = (
@@ -1565,7 +1852,7 @@ class StockAnalysisPipeline:
                 daily_market_context,
                 report_language=report_language,
             )
-            
+
             if realtime_quote:
                 initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
             if chip_data:
@@ -1578,6 +1865,8 @@ class StockAnalysisPipeline:
             # can consume it through the existing news_context channel
             social_evidence_context: Optional[str] = None
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
+                if _is_current_stock_cancelled():
+                    return None
                 try:
                     social_context = self.social_sentiment_service.get_social_context(code)
                     if social_context:
@@ -1649,6 +1938,8 @@ class StockAnalysisPipeline:
             news_evidence_token = activate_news_evidence_scope()
             news_evidence = get_current_news_evidence()
             try:
+                if _is_current_stock_cancelled():
+                    return None
                 record_llm_run_started(
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
@@ -1668,6 +1959,8 @@ class StockAnalysisPipeline:
                 reset_news_evidence_scope(news_evidence_token)
 
             # 转换为 AnalysisResult
+            if _is_current_stock_cancelled():
+                return None
             result = self._agent_result_to_analysis_result(
                 agent_result,
                 code,
@@ -1723,7 +2016,8 @@ class StockAnalysisPipeline:
                 if not pass_integrity:
                     apply_placeholder_fill(result, missing)
                     logger.info(
-                        "[LLM完整性] integrity_mode=agent_weak 必填字段缺失 %s，已占位补全",
+                        "[LLM Integrity] integrity_mode=agent_weak missing required fields %s, "
+                        "filled with placeholders",
                         missing,
                     )
             # chip_structure fallback (Issue #589), before save_analysis_history
@@ -1867,6 +2161,7 @@ class StockAnalysisPipeline:
                             ),
                         )
                     )
+                validate_sniper_price_sanity(result, initial_context)
 
             if result:
                 self._append_daily_data_source(
@@ -1881,17 +2176,27 @@ class StockAnalysisPipeline:
             # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
             if self.search_service is not None and self.search_service.is_available:
                 try:
+                    if _is_current_stock_cancelled():
+                        return None
                     news_response = self.search_service.search_stock_news(
                         stock_code=("" if is_index else code),
                         stock_name=resolved_stock_name,
                         max_results=5
                     )
+                    if _is_current_stock_cancelled():
+                        return None
                     # 这次补查只为持久化新闻情报（Fixes #396），刻意不写
                     # result.news_result_count：它发生在分析结束之后，与 Agent 实际
                     # 消费的证据无关，用它做披露判定会两个方向都失真。真正的计数在
                     # executor.run() 的证据作用域里收集（见上文）。
-                    if news_response.success and news_response.results:
+                    if (
+                        news_response.success
+                        and news_response.results
+                        and not _is_current_stock_cancelled()
+                    ):
                         query_context = self._build_query_context(query_id=query_id)
+                        if _is_current_stock_cancelled():
+                            return None
                         self.db.save_news_intel(
                             code=code,
                             name=resolved_stock_name,
@@ -1900,13 +2205,18 @@ class StockAnalysisPipeline:
                             response=news_response,
                             query_context=query_context
                         )
-                        logger.info(f"[{code}] Agent 模式: 新闻情报已保存 {len(news_response.results)} 条")
+                        logger.info(f"[{code}] Agent mode: saved {len(news_response.results)} news intelligence items")
                 except Exception as e:
-                    logger.warning(f"[{code}] Agent 模式保存新闻情报失败: {e}")
+                    logger.warning(f"[{code}] Agent mode failed to save news intelligence: {e}")
 
             # 保存分析历史记录
+            if result and result.success and _is_current_stock_cancelled():
+                logger.warning(f"[{code}] Agent mode cancelled due to timeout, skipping analysis history save")
+                return None
             if result and result.success:
                 try:
+                    if _is_current_stock_cancelled():
+                        return None
                     agent_context_snapshot = self._build_context_snapshot(
                         enhanced_context={
                             **self._without_runtime_prompt_context(initial_context),
@@ -1920,6 +2230,8 @@ class StockAnalysisPipeline:
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
+                    if _is_current_stock_cancelled():
+                        return None
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -1940,13 +2252,15 @@ class StockAnalysisPipeline:
                             saved_history_id if valid_saved_history_id else None
                         ),
                     )
-                    if valid_saved_history_id:
+                    if valid_saved_history_id and not _is_current_stock_cancelled():
                         self._persist_skill_opinion_samples_after_history_save(
                             runtime_facts=getattr(agent_result, "runtime_facts", None),
                             analysis_history_id=saved_history_id,
                             stock_code=code,
                             analysis_context_pack_overview=analysis_context_pack_overview,
                         )
+                        if _is_current_stock_cancelled():
+                            return None
                         self._extract_decision_signal_after_history_save(
                             result=result,
                             query_id=query_id,
@@ -1966,13 +2280,13 @@ class StockAnalysisPipeline:
                         metadata_saved=False,
                         error_message=e,
                     )
-                    logger.warning(f"[{code}] 保存 Agent 分析历史失败: {e}")
+                    logger.warning(f"[{code}] Failed to save Agent analysis history: {e}")
 
             return result
 
         except Exception as e:
-            logger.error(f"[{code}] Agent 分析失败: {e}")
-            logger.exception(f"[{code}] Agent 详细错误信息:")
+            logger.error(f"[{code}] Agent analysis failed: {e}")
+            logger.exception(f"[{code}] Agent detailed error:")
             return None
 
     def _load_agent_analysis_context(
@@ -2011,14 +2325,14 @@ class StockAnalysisPipeline:
     ) -> Optional[Dict[str, Any]]:
         """Load analysis context, fetching JP/KR/TW daily bars when DB has no context."""
         context = self.db.get_analysis_context(code)
-        if isinstance(context, dict) and context:
+        if _is_current_stock_cancelled() or (isinstance(context, dict) and context):
             return context
 
         if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
             market = "cn"
         else:
             market = get_market_for_stock(normalize_stock_code(code))
-        if market not in {"jp", "kr", "tw"}:
+        if market not in {"jp", "kr", "tw", "au"}:
             return context
 
         try:
@@ -2027,6 +2341,8 @@ class StockAnalysisPipeline:
             logger.warning("[%s] JP/KR daily fallback fetch failed: %s", code, exc)
             return context
 
+        if _is_current_stock_cancelled():
+            return context
         if df is None or df.empty:
             logger.warning("[%s] JP/KR daily fallback returned empty data", code)
             return context
@@ -2127,7 +2443,7 @@ class StockAnalysisPipeline:
                 get_context_kwargs["current_query_id"] = current_query_id
             return service.get_context(**get_context_kwargs)
         except Exception as exc:
-            logger.warning("加载大盘环境上下文失败，个股分析继续: %s", exc, exc_info=True)
+            logger.warning("Failed to load daily market context, continuing stock analysis: %s", exc, exc_info=True)
             return None
 
     def _get_daily_market_context_service_lock(self) -> threading.Lock:
@@ -2174,6 +2490,69 @@ class StockAnalysisPipeline:
         target_context["daily_market_context"] = safe_context
         target_context["daily_market_context_summary"] = prompt_section
 
+    def _load_cross_asset_context(
+        self,
+        market: str,
+        *,
+        target_date: Optional[date] = None,
+        stock_code: Optional[str] = None,
+    ) -> Optional[CrossAssetContext]:
+        """Load the low-sensitivity cross-asset context (Issue #1910).
+
+        Mirrors ``_load_daily_market_context``: strict switch short-circuit +
+        all-swallowing ``try/except`` → ``None``. When the switch is off the
+        pipeline performs zero cross-asset work: no fetching, no prompt
+        injection.
+
+        Note: the config gate requires the attribute to be explicitly ``True``.
+        With the opt-in default (``cross_asset_context_enabled=False``) an
+        unconfigured deployment has zero cross-asset behaviour; config objects
+        predating the field (legacy snapshots / lightweight test stubs) are
+        treated as disabled as well.
+        """
+        if getattr(self.config, "cross_asset_context_enabled", None) is not True:
+            return None
+
+        try:
+            trade_date = target_date or date.today()
+            service = get_default_cross_asset_context_service()
+            return service.get_context(
+                market,
+                trade_date,
+                stock_code,
+                config=self.config,
+            )
+        except Exception as exc:
+            logger.warning("Failed to load cross-asset context, continuing stock analysis: %s", exc, exc_info=True)
+            return None
+
+    @staticmethod
+    def _attach_cross_asset_context(
+        target_context: Dict[str, Any],
+        cross_asset_context: Optional[CrossAssetContext],
+        *,
+        report_language: str,
+    ) -> None:
+        """Attach only the safe cross-asset summary to runtime analysis context.
+
+        Writes ``cross_asset_context`` (safe dict) plus
+        ``cross_asset_context_summary`` (rendered prompt section), only when
+        the rendered section is non-empty — mirroring
+        ``_attach_daily_market_context``. The raw payload never enters the
+        runtime context.
+        """
+        if cross_asset_context is None:
+            return
+        safe_context = cross_asset_context.to_safe_dict()
+        prompt_section = format_cross_asset_context_prompt_section(
+            safe_context,
+            report_language=report_language,
+        )
+        if not prompt_section:
+            return
+        target_context["cross_asset_context"] = safe_context
+        target_context["cross_asset_context_summary"] = prompt_section
+
     def _agent_result_to_analysis_result(
         self,
         agent_result,
@@ -2216,13 +2595,18 @@ class StockAnalysisPipeline:
                 "sentiment_score",
                 scalar=True,
             )
-            if self._is_agent_field_missing(raw_score, scalar=True):
+            parsed_score = (
+                None
+                if self._is_agent_field_missing(raw_score, scalar=True)
+                else self._parse_sentiment_score(raw_score)
+            )
+            if parsed_score is None:
                 fallback_score = self._trend_score_fallback(trend_result)
                 if fallback_score is not None:
                     result.sentiment_score = fallback_score
                     self._mark_trend_fallback_source(result)
             else:
-                result.sentiment_score = self._safe_int(raw_score, 50)
+                result.sentiment_score = parsed_score
 
             raw_trend = self._agent_dashboard_value(
                 dash,
@@ -2431,11 +2815,23 @@ class StockAnalysisPipeline:
     def _is_agent_placeholder_text(text: str) -> bool:
         if not text:
             return True
-        return text.lower() in {"n/a", "na", "none", "null", "unknown", "tbd"} or text in {
+        return text.lower() in {
+            "n/a",
+            "na",
+            "none",
+            "null",
+            "unknown",
+            "tbd",
+            "data unavailable",
+        } or text in {
             "未知",
             "待补充",
             "数据缺失",
             "无",
+            "미정",
+            "알 수 없음",
+            "데이터 없음",
+            "없음",
         }
 
     @staticmethod
@@ -2450,7 +2846,7 @@ class StockAnalysisPipeline:
             if not allow_dict or not value:
                 return True
             return not StockAnalysisPipeline._extract_advice_text_from_dict(value)
-        if value is None:
+        if value is None or (scalar and isinstance(value, bool)):
             return True
         if expect_text and scalar:
             if not isinstance(value, str):
@@ -2598,7 +2994,7 @@ class StockAnalysisPipeline:
         ):
             current = dashboard.get(key)
             if key == "sentiment_score":
-                if self._is_agent_field_missing(current, scalar=True):
+                if self._is_agent_field_missing(current, scalar=True) or self._parse_sentiment_score(current) is None:
                     dashboard[key] = getattr(result, key)
             elif self._is_agent_field_missing(current, scalar=True, expect_text=True):
                 dashboard[key] = getattr(result, key)
@@ -2607,6 +3003,8 @@ class StockAnalysisPipeline:
         if not isinstance(core, dict):
             core = {}
             dashboard["core_conclusion"] = core
+        if "position_advice" in core and not isinstance(core.get("position_advice"), dict):
+            core["position_advice"] = {}
         if self._is_agent_field_missing(core.get("one_sentence"), scalar=True):
             core["one_sentence"] = result.analysis_summary or self._summary_fallback_from_result(
                 result,
@@ -2630,6 +3028,20 @@ class StockAnalysisPipeline:
             risk_factors = getattr(trend_result, "risk_factors", None) or []
             intelligence["risk_alerts"] = list(risk_factors)
 
+        # Unconditionally sanitize malformed battle_plan containers for all decision types
+        # (including sell) so downstream history persistence and API response builders
+        # never crash on non-dict battle_plan / sniper_points payloads.
+        if "battle_plan" in dashboard and not isinstance(dashboard.get("battle_plan"), dict):
+            dashboard["battle_plan"] = {}
+        existing_battle = dashboard.get("battle_plan")
+        if isinstance(existing_battle, dict):
+            if "sniper_points" in existing_battle and not isinstance(existing_battle.get("sniper_points"), dict):
+                existing_battle["sniper_points"] = {}
+            if "position_strategy" in existing_battle and not isinstance(existing_battle.get("position_strategy"), dict):
+                existing_battle["position_strategy"] = {}
+            if "action_checklist" in existing_battle and not isinstance(existing_battle.get("action_checklist"), list):
+                existing_battle["action_checklist"] = []
+
         if result.decision_type in ("buy", "hold"):
             battle = dashboard.get("battle_plan")
             if not isinstance(battle, dict):
@@ -2640,10 +3052,42 @@ class StockAnalysisPipeline:
                 sniper_points = {}
                 battle["sniper_points"] = sniper_points
             if self._is_agent_field_missing(sniper_points.get("stop_loss"), scalar=True):
-                sniper_points["stop_loss"] = self._stop_loss_fallback_from_trend(
+                fallback_stop_loss = self._stop_loss_fallback_from_trend(
                     trend_result,
                     report_language,
                 )
+                sniper_points["stop_loss"] = fallback_stop_loss
+                if not self._is_agent_field_missing(fallback_stop_loss, scalar=True):
+                    position_strategy = battle.get("position_strategy")
+                    if isinstance(position_strategy, dict):
+                        risk_ctrl = position_strategy.get("risk_control")
+                        if isinstance(risk_ctrl, str):
+                            updated_risk_ctrl = self._replace_placeholder_stop_loss_risk_control(
+                                risk_ctrl,
+                                fallback_stop_loss,
+                            )
+                            if updated_risk_ctrl is not None:
+                                position_strategy["risk_control"] = updated_risk_ctrl
+
+    @staticmethod
+    def _replace_placeholder_stop_loss_risk_control(
+        risk_ctrl: str,
+        stop_loss: Any,
+    ) -> Optional[str]:
+        """Update orchestrator-generated placeholder risk_control text when stop_loss backfills."""
+        stripped = risk_ctrl.strip()
+        prefix_placeholder_pairs = (
+            ("止损参考：", "待补充"),
+            ("止损参考 ", "待补充"),
+            ("Stop-loss reference: ", "TBD"),
+            ("Stop-loss reference ", "TBD"),
+            ("손절 참고: ", "미정"),
+            ("손절 참고 ", "미정"),
+        )
+        for prefix, placeholder in prefix_placeholder_pairs:
+            if stripped == f"{prefix}{placeholder}":
+                return f"{prefix}{stop_loss}"
+        return None
 
     @staticmethod
     def _stop_loss_fallback_from_trend(
@@ -2718,26 +3162,77 @@ class StockAnalysisPipeline:
             return True
         return False
 
+    _SQLITE_INT64_MIN = -(1 << 63)
+    _SQLITE_INT64_MAX = (1 << 63) - 1
+    _SAFE_INT_STR_RE = re.compile(
+        r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:分|%|点|점|pts?|points?|/100)?\s*$",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _parse_safe_int(value: Any) -> Optional[int]:
+        """Parse finite int/numeric-with-unit values within SQLite int64 bounds."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return (
+                value
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= value <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value) or abs(value) > 1e19:
+                return None
+            parsed = int(value)
+            return (
+                parsed
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= parsed <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                num = float(text)
+            except OverflowError:
+                return None
+            except ValueError:
+                match = StockAnalysisPipeline._SAFE_INT_STR_RE.match(text)
+                if not match:
+                    return None
+                try:
+                    num = float(match.group(1))
+                except (OverflowError, ValueError):
+                    return None
+            if not math.isfinite(num) or abs(num) > 1e19:
+                return None
+            parsed = int(num)
+            return (
+                parsed
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= parsed <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        return None
+
+    @staticmethod
+    def _parse_sentiment_score(value: Any) -> Optional[int]:
+        """Parse a valid report sentiment score within the 0-100 schema range."""
+        parsed = StockAnalysisPipeline._parse_safe_int(value)
+        if parsed is None or not (0 <= parsed <= 100):
+            return None
+        return parsed
+
     @staticmethod
     def _safe_int(value: Any, default: int = 50) -> int:
         """安全地将值转换为整数。"""
-        if value is None:
-            return default
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return int(value)
-        if isinstance(value, str):
-            import re
-            match = re.search(r'-?\d+', value)
-            if match:
-                return int(match.group())
-        return default
-    
+        parsed = StockAnalysisPipeline._parse_safe_int(value)
+        return default if parsed is None else parsed
+
     def _describe_volume_ratio(self, volume_ratio: float) -> str:
         """
         量比描述
-        
+
         量比 = 当前成交量 / 过去5日平均成交量
         """
         if volume_ratio < 0.5:
@@ -3082,7 +3577,7 @@ class StockAnalysisPipeline:
             try:
                 updater(query_id=query_id, code=code, diagnostics=diagnostic_snapshot)
             except Exception as exc:
-                logger.warning("回写运行诊断快照失败（fail-open）: %s", exc)
+                logger.warning("Failed to write back run diagnostic snapshot (fail-open): %s", exc)
             return
 
         if notification_run is None:
@@ -3101,7 +3596,7 @@ class StockAnalysisPipeline:
                     notification_runs=[notification_run],
                 )
             except Exception as exc:
-                logger.warning("回写通知诊断快照失败（fail-open）: %s", exc)
+                logger.warning("Failed to write back notification diagnostic snapshot (fail-open): %s", exc)
 
     def _load_persisted_intelligence_context(
         self,
@@ -3153,7 +3648,7 @@ class StockAnalysisPipeline:
                     lines.append(f"   来源：{url}")
             return "\n".join(lines)
         except Exception as exc:
-            logger.debug("读取本地资讯证据失败（fail-open）: %s", exc)
+            logger.debug("Failed to read local intelligence evidence (fail-open): %s", exc)
             return None
 
     def _build_legacy_analysis_artifacts(
@@ -3314,6 +3809,40 @@ class StockAnalysisPipeline:
         return get_effective_trading_date(market, current_time=current_time)
 
     @staticmethod
+    def _filter_closed_daily_bars(
+        df: Optional[pd.DataFrame],
+        target_date: date,
+    ) -> Optional[pd.DataFrame]:
+        """Keep only daily bars on or before the effective closed trading date."""
+        if df is None or df.empty:
+            return df
+        if "date" in df.columns:
+            raw_dates = df["date"]
+        elif isinstance(df.index, pd.DatetimeIndex):
+            raw_dates = pd.Series(df.index, index=df.index)
+        else:
+            return df
+        try:
+            parsed = pd.to_datetime(raw_dates, errors="coerce")
+            if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+                parsed = parsed.dt.tz_localize(None)
+            mask = parsed.notna() & (parsed.dt.date <= target_date)
+        except (TypeError, ValueError):
+            def _to_bar_date(val: Any) -> Optional[date]:
+                if val is None or pd.isna(val):
+                    return None
+                ts = pd.to_datetime(val, errors="coerce")
+                if pd.isna(ts):
+                    return None
+                if getattr(ts, "tzinfo", None) is not None:
+                    ts = ts.tz_localize(None)
+                return ts.date()
+
+            bar_dates = [_to_bar_date(v) for v in raw_dates]
+            mask = pd.Series([d is not None and d <= target_date for d in bar_dates], index=df.index)
+        return df.loc[mask].copy()
+
+    @staticmethod
     def _safe_to_dict(value: Any) -> Optional[Dict[str, Any]]:
         """
         安全转换为字典
@@ -3378,7 +3907,7 @@ class StockAnalysisPipeline:
             })
 
         return context
-    
+
     def process_single_stock(
         self,
         code: str,
@@ -3387,6 +3916,7 @@ class StockAnalysisPipeline:
         report_type: ReportType = ReportType.SIMPLE,
         analysis_query_id: Optional[str] = None,
         current_time: Optional[datetime] = None,
+        force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
     ) -> Optional[AnalysisResult]:
         """
@@ -3407,12 +3937,13 @@ class StockAnalysisPipeline:
             single_stock_notify: 是否启用单股推送模式（每分析完一只立即推送）
             report_type: 报告类型枚举（从配置读取，Issue #119）
             current_time: 本轮运行冻结的参考时间，用于统一断点续传目标交易日判断
+            force_refresh: 是否忽略可复用的本地行情缓存并重新获取
             analysis_target: 结构化分析目标（指数目标用于推导 market=cn 与能力矩阵）
 
         Returns:
             AnalysisResult 或 None
         """
-        logger.info(f"========== 开始处理 {code} ==========")
+        logger.info(f"========== Processing {code} ==========")
 
         from src.services.history_loader import set_frozen_target_date, reset_frozen_target_date
         frozen_td = self._resolve_resume_target_date(
@@ -3433,35 +3964,53 @@ class StockAnalysisPipeline:
             self._emit_progress(12, f"{code}：正在准备分析任务")
             # Step 1: 获取并保存数据
             success, error = self.fetch_and_save_stock_data(
-                code, current_time=current_time, analysis_target=analysis_target
+                code,
+                force_refresh=force_refresh,
+                current_time=current_time,
+                analysis_target=analysis_target,
             )
-            
+            if _is_current_stock_cancelled():
+                logger.warning("[%s] Cancelled due to timeout, skipping remaining analysis", code)
+                return None
+
             if not success:
-                logger.warning(f"[{code}] 数据获取失败: {error}")
+                logger.warning(f"[{code}] Data fetch failed: {error}")
+                # ASX is fail-closed: no invented neutral rating after data failure.
+                if get_market_for_stock(code) == "au":
+                    return None
                 # 即使获取失败，也尝试用已有数据分析
             else:
                 self._emit_progress(16, f"{code}：行情数据准备完成")
-            
+
+            if get_market_for_stock(code) == "au":
+                cached_rows = self.db.get_latest_data(code, days=60)
+                if not cached_rows or any(getattr(row, "data_source", None) != "YfinanceFetcher" for row in cached_rows):
+                    logger.error("[%s] ASX history missing or contains untrusted legacy providers; refusing analysis", code)
+                    return None
+
             # Step 2: AI 分析
             if skip_analysis:
-                logger.info(f"[{code}] 跳过 AI 分析（dry-run 模式）")
+                logger.info(f"[{code}] Skipping AI analysis (dry-run mode)")
                 return None
-            
+
             analyze_kwargs = {"query_id": effective_query_id}
             if current_time is not None:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
             result = self.analyze_stock(code, report_type, **analyze_kwargs)
-            
+            if _is_current_stock_cancelled():
+                logger.warning("[%s] Cancelled due to timeout, discarding analysis result", code)
+                return None
+
             if result and result.success:
                 logger.info(
-                    f"[{code}] 分析完成: {result.operation_advice}, "
-                    f"评分 {result.sentiment_score}"
+                    f"[{code}] Analysis completed: {result.operation_advice}, "
+                    f"score {result.sentiment_score}"
                 )
-                
+
                 # 单股推送模式（#55）：每分析完一只股票立即推送
-                if single_stock_notify:
+                if single_stock_notify and not _is_current_stock_cancelled():
                     self._send_single_stock_notification(
                         result,
                         report_type=report_type,
@@ -3469,14 +4018,14 @@ class StockAnalysisPipeline:
                     )
             elif result:
                 logger.warning(
-                    f"[{code}] 分析未成功: {result.error_message or '未知错误'}"
+                    f"[{code}] Analysis unsuccessful: {result.error_message or 'unknown error'}"
                 )
-            
+
             return result
-            
+
         except Exception as e:
             # 捕获所有异常，确保单股失败不影响整体
-            logger.exception(f"[{code}] 处理过程发生未知异常: {e}")
+            logger.exception(f"[{code}] Unexpected error during processing: {e}")
             return None
         finally:
             reset_run_diagnostic_context(diag_token)
@@ -3503,6 +4052,27 @@ class StockAnalysisPipeline:
             analysis_summary=f"⚠️ 分析失败（未纳入 AI 研判）：{reason}",
             dashboard=None,
         )
+
+    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+        # Small lists are cheaper to fetch individually.
+        if len(stock_codes) >= 5:
+            daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
+            if daily_prefetch_count > 0:
+                logger.info(
+                    "[prefetch] component=daily_kline_prefetch action=complete "
+                    "provider=TickFlowFetcher cached=%d stock_count=%d",
+                    daily_prefetch_count,
+                    len(stock_codes),
+                )
+            if _is_current_stock_cancelled():
+                return
+            prefetch_count = self.fetcher_manager.prefetch_realtime_quotes(stock_codes)
+            if prefetch_count > 0:
+                logger.info("Batch prefetch enabled: cached %d realtime quotes", prefetch_count)
+
+        # Issue #455: Skip name lookup for data-only runs.
+        if not dry_run and not _is_current_stock_cancelled():
+            self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
 
     def run(
         self,
@@ -3534,16 +4104,16 @@ class StockAnalysisPipeline:
             分析结果列表
         """
         start_time = time.time()
-        
+
         # 使用配置中的股票列表
         if stock_codes is None:
             self.config.refresh_stock_list()
             stock_codes = self.config.stock_list
-        
+
         if not stock_codes:
-            logger.error("未配置自选股列表，请在 .env 文件中设置 STOCK_LIST")
+            logger.error("Watchlist not configured; please set STOCK_LIST in .env")
             return []
-        
+
         # 过滤 unsupported 目标并按 canonical identity 去重，均发生在
         # prefetch/provider 调用前；无结构化 target 的旧入口保持原行为。
         if analysis_targets is not None:
@@ -3555,7 +4125,7 @@ class StockAnalysisPipeline:
             for code, target in zip(stock_codes, analysis_targets):
                 if target is not None and target.asset_type == ParseStatus.UNSUPPORTED:
                     logger.warning(
-                        "跳过 unsupported 目标 %r（%s），不触发网络请求",
+                        "Skipping unsupported target %r (%s), no network request triggered",
                         code,
                         target.unsupported_reason or "unsupported",
                     )
@@ -3566,7 +4136,7 @@ class StockAnalysisPipeline:
                     else code
                 )
                 if identity in seen_identities:
-                    logger.info("跳过重复分析目标 %s（canonical_id=%s）", code, identity)
+                    logger.info("Skipping duplicate analysis target %s (canonical_id=%s)", code, identity)
                     continue
                 seen_identities.add(identity)
                 supported_codes.append(code)
@@ -3574,37 +4144,20 @@ class StockAnalysisPipeline:
             stock_codes = supported_codes
             analysis_targets = supported_targets
             if not stock_codes:
-                logger.warning("批次中所有目标均 unsupported，无任务可执行")
+                logger.warning("All targets in batch are unsupported; no tasks to execute")
                 return []
 
-        logger.info(f"===== 开始分析 {len(stock_codes)} 只股票 =====")
-        logger.info(f"股票列表: {', '.join(stock_codes)}")
-        logger.info(f"并发数: {self.max_workers}, 模式: {'仅获取数据' if dry_run else '完整分析'}")
+        logger.info(f"===== Starting analysis for {len(stock_codes)} stocks =====")
+        logger.info(f"Stock list: {', '.join(stock_codes)}")
+        logger.info(f"Concurrency: {self.max_workers}, mode: {'fetch-only' if dry_run else 'full analysis'}")
 
         # 冻结本轮运行的统一参考时间，避免跨市场收盘边界时同批股票使用不同目标交易日。
         resume_reference_time = current_time or datetime.now(timezone.utc)
-        
-        # === 批量预取实时行情（优化：避免每只股票都触发全量拉取）===
-        # 只有股票数量 >= 5 时才进行预取，少量股票直接逐个查询更高效
-        if len(stock_codes) >= 5:
-            daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
-            if daily_prefetch_count > 0:
-                logger.info(
-                    "[prefetch] component=daily_kline_prefetch action=complete "
-                    "provider=TickFlowFetcher cached=%d stock_count=%d",
-                    daily_prefetch_count,
-                    len(stock_codes),
-                )
 
-            prefetch_count = self.fetcher_manager.prefetch_realtime_quotes(stock_codes)
-            if prefetch_count > 0:
-                logger.info(f"已启用批量预取架构：一次拉取全市场数据，{len(stock_codes)} 只股票共享缓存")
-
-        # Issue #455: 预取股票名称，避免并发分析时显示「股票xxxxx」
-        # dry_run 仅做数据拉取，不需要名称预取，避免额外网络开销
-        if not dry_run:
-            self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
-
+        per_stock_timeout = max(
+            0,
+            int(getattr(self.config, "per_stock_timeout_seconds", 300) or 0),
+        )
         # 单股推送模式（#55）：从配置读取
         single_stock_notify = getattr(self.config, 'single_stock_notify', False)
         # Issue #119: 从配置读取报告类型
@@ -3620,16 +4173,31 @@ class StockAnalysisPipeline:
 
         if single_stock_notify:
             logger.info(
-                "已启用单股推送模式：分析仍并发执行，通知改为在结果收集侧串行发送（报告类型: %s）",
+                "Single-stock notification mode enabled: analysis runs concurrently, "
+                "notifications sent serially on collection (report_type: %s)",
                 report_type_str,
             )
-        
+
         results: List[AnalysisResult] = []
-        
-        # 使用线程池并发处理
+
+        # 使用线程池并发处理，并为单只股票卡死提供有界超时隔离
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            # 提交任务
+        executor = (
+            _DaemonThreadStockExecutor(per_stock_timeout, self.max_workers)
+            if per_stock_timeout > 0
+            else ThreadPoolExecutor(max_workers=self.max_workers)
+        )
+        try:
+            if len(stock_codes) >= 5 or not dry_run:
+                if isinstance(executor, _DaemonThreadStockExecutor):
+                    prefetch = executor.submit_prefetch(
+                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                    )
+                    if prefetch is not None:
+                        prefetch.result()
+                else:
+                    self._prefetch_batch_data(stock_codes, dry_run)
+
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
                 target = (
@@ -3652,58 +4220,73 @@ class StockAnalysisPipeline:
                     **submit_kwargs,
                 )
                 future_to_code[future] = code
-            
-            # 收集结果
-            for idx, future in enumerate(as_completed(future_to_code)):
-                code = future_to_code[future]
-                try:
-                    result = future.result()
-                    if result and result.success:
-                        results.append(result)
-                        if single_stock_notify and send_notification and not dry_run:
-                            self._send_single_stock_notification(
-                                result,
-                                report_type=report_type,
-                                fallback_code=code,
+
+            pending = set(future_to_code.keys())
+            completed_count = 0
+            while pending:
+                if isinstance(executor, _DaemonThreadStockExecutor):
+                    done = executor.wait_for_results(pending)
+                    if not done:
+                        break
+                    pending.difference_update(done)
+                else:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+
+                for future in done:
+                    completed_count += 1
+                    code = future_to_code[future]
+                    try:
+                        result = future.result()
+                        if result and result.success:
+                            results.append(result)
+                            if single_stock_notify and send_notification and not dry_run:
+                                self._send_single_stock_notification(
+                                    result,
+                                    report_type=report_type,
+                                    fallback_code=code,
+                                )
+                        elif result and not result.success:
+                            logger.warning(
+                                f"[{code}] Analysis result marked as failed, excluded from summary: "
+                                f"{result.error_message or 'unknown reason'}"
                             )
-                    else:
-                        # 方案1：分析失败（或任务异常无结果）时保留占位块，
-                        # 使每日报告的股票数恒等于 STOCK_LIST 长度，且一眼可见哪只未出。
-                        if result is None:
-                            fail_reason = "任务执行异常（未返回分析结果）"
-                            fail_name = None
+                        elif result and not result.success:
+                            logger.warning(
+                                f"[{code}] Analysis result marked as failed, excluded from summary: "
+                                f"{result.error_message or 'unknown reason'}"
+                            )
+                            # 方案1：失败也保留占位块，使报告股票数恒等于 STOCK_LIST 长度
+                            placeholder = self._make_failure_placeholder(
+                                code, getattr(result, "name", None),
+                                result.error_message or "未知原因",
+                            )
+                            results.append(placeholder)
                         else:
-                            fail_reason = result.error_message or "未知原因"
-                            fail_name = getattr(result, "name", None)
+                            # result is None：任务异常无结果，兜底留占位块
+                            placeholder = self._make_failure_placeholder(
+                                code, None, "任务执行异常（未返回分析结果）"
+                            )
+                            results.append(placeholder)
+
+                        # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
+                        if completed_count < len(stock_codes) and analysis_delay > 0:
+                            logger.debug(f"Waiting {analysis_delay}s before next stock...")
+                            time.sleep(analysis_delay)
+
+                    except Exception as e:
+                        logger.error(f"[{code}] Task execution failed: {e}")
+                        # 兜底：线程抛异常也保留占位块，避免报告漏掉该标的
                         placeholder = self._make_failure_placeholder(
-                            code, fail_name, fail_reason
+                            code, None, f"任务执行异常: {e}"
                         )
                         results.append(placeholder)
-                        logger.warning(
-                            f"[{code}] 分析未成功，已保留失败占位块（不计入研判统计）: {fail_reason}"
-                        )
 
-                    # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
-                    if idx < len(stock_codes) - 1 and analysis_delay > 0:
-                        # 注意：此 sleep 发生在“主线程收集 future 的循环”中，
-                        # 并不会阻止线程池中的任务同时发起网络请求。
-                        # 因此它对降低并发请求峰值的效果有限；真正的峰值主要由 max_workers 决定。
-                        # 该行为目前保留（按需求不改逻辑）。
-                        logger.debug(f"等待 {analysis_delay} 秒后继续下一只股票...")
-                        time.sleep(analysis_delay)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
-                except Exception as e:
-                    logger.error(f"[{code}] 任务执行失败: {e}")
-                    # 兜底：线程抛异常（future.result 抛错）也保留占位块，
-                    # 避免报告漏掉该标的导致数量飘忽。
-                    placeholder = self._make_failure_placeholder(
-                        code, None, f"任务执行异常: {e}"
-                    )
-                    results.append(placeholder)
-        
         # 统计
         elapsed_time = time.time() - start_time
-        
+
         # dry-run 模式下，数据获取成功即视为成功
         if dry_run:
             # 检查哪些股票的最新可复用交易日数据已存在
@@ -3728,10 +4311,10 @@ class StockAnalysisPipeline:
             # 失败占位块（success=False）不计入“成功”统计，仅计入尝试的股票总数。
             success_count = sum(1 for r in results if getattr(r, "success", False))
             fail_count = len(stock_codes) - success_count
-        
-        logger.info("===== 分析完成 =====")
-        logger.info(f"成功: {success_count}, 失败: {fail_count}, 耗时: {elapsed_time:.2f} 秒")
-        
+
+        logger.info("===== Analysis completed =====")
+        logger.info(f"Succeeded: {success_count}, failed: {fail_count}, elapsed: {elapsed_time:.2f}s")
+
         # 保存报告到本地文件（无论是否推送通知都保存）
         if results and not dry_run:
             self._save_local_report(results, report_type)
@@ -3740,15 +4323,15 @@ class StockAnalysisPipeline:
         if results and send_notification and not dry_run:
             if single_stock_notify:
                 # 单股推送模式：只保存汇总报告，不再重复推送
-                logger.info("单股推送模式：跳过汇总推送，仅保存报告到本地")
+                logger.info("Single-stock notification mode: skipping summary push, saving report locally only")
                 self._send_notifications(results, report_type, skip_push=True)
             elif merge_notification:
                 # 合并模式（Issue #190）：仅保存，不推送，由 main 层合并个股+大盘后统一发送
-                logger.info("合并推送模式：跳过本次推送，将在个股+大盘复盘后统一发送")
+                logger.info("Merge notification mode: skipping push here, will send combined with market review")
                 self._send_notifications(results, report_type, skip_push=True)
             else:
                 self._send_notifications(results, report_type)
-        
+
         return results
 
     def _send_single_stock_notification(
@@ -3771,13 +4354,13 @@ class StockAnalysisPipeline:
             try:
                 if report_type == ReportType.FULL:
                     report_content = self.notifier.generate_dashboard_report([result])
-                    logger.info(f"[{stock_code}] 使用完整报告格式")
+                    logger.info(f"[{stock_code}] Using full report format")
                 elif report_type == ReportType.BRIEF:
                     report_content = self.notifier.generate_brief_report([result])
-                    logger.info(f"[{stock_code}] 使用简洁报告格式")
+                    logger.info(f"[{stock_code}] Using brief report format")
                 else:
                     report_content = self.notifier.generate_single_stock_report(result)
-                    logger.info(f"[{stock_code}] 使用精简报告格式")
+                    logger.info(f"[{stock_code}] Using simple report format")
 
                 save_report = getattr(self.notifier, "save_report_to_file", None)
                 if callable(save_report):
@@ -3785,9 +4368,9 @@ class StockAnalysisPipeline:
                         date_str = datetime.now().strftime('%Y%m%d')
                         filename = f"report_{date_str}_{stock_code}.md"
                         filepath = save_report(report_content, filename=filename)
-                        logger.info(f"[{stock_code}] 单股报告已保存到本地: {filepath}")
+                        logger.info(f"[{stock_code}] Single-stock report saved locally: {filepath}")
                     except Exception as exc:
-                        logger.warning(f"[{stock_code}] 单股报告保存失败: {exc}")
+                        logger.warning(f"[{stock_code}] Failed to save single-stock report: {exc}")
 
                 if not self.notifier.is_available():
                     notification_run = self._build_notification_run_snapshot(
@@ -3835,9 +4418,9 @@ class StockAnalysisPipeline:
                     notification_run=notification_run,
                 )
                 if sent:
-                    logger.info(f"[{stock_code}] 单股推送成功")
+                    logger.info(f"[{stock_code}] Single-stock push succeeded")
                 else:
-                    logger.warning(f"[{stock_code}] 单股推送失败")
+                    logger.warning(f"[{stock_code}] Single-stock push failed")
             except Exception as e:
                 notification_run = self._build_notification_run_snapshot(
                     channel="report",
@@ -3856,7 +4439,7 @@ class StockAnalysisPipeline:
                     fallback_code=fallback_code,
                     notification_run=notification_run,
                 )
-                logger.error(f"[{stock_code}] 单股推送异常: {e}")
+                logger.error(f"[{stock_code}] Single-stock push error: {e}")
 
     def _save_local_report(
         self,
@@ -3871,7 +4454,7 @@ class StockAnalysisPipeline:
             report = self._generate_aggregate_report(results, report_type)
         except Exception as e:
             self._last_local_report_error = str(e)
-            logger.error("生成本地报告内容失败: %s", e)
+            logger.error("Failed to generate local report content: %s", e)
             return None
 
         try:
@@ -3879,20 +4462,20 @@ class StockAnalysisPipeline:
             if filepath:
                 filepath = str(filepath)
                 self._last_local_report_path = filepath
-                logger.info(f"决策仪表盘日报已保存: {filepath}")
+                logger.info(f"Decision dashboard daily report saved: {filepath}")
                 return filepath
             self._last_local_report_error = "notifier returned empty report path"
-            logger.error("保存本地报告失败: 通知服务未返回报告路径")
+            logger.error("Failed to save local report: notifier returned no report path")
         except Exception as e:
             self._last_local_report_error = str(e)
-            logger.error(f"保存本地报告失败: {e}")
+            logger.error(f"Failed to save local report: {e}")
 
-        logger.warning("尝试回退到本地文件系统路径保存聚合报告")
+        logger.warning("Attempting fallback save of aggregate report to local filesystem")
         fallback_path = self._fallback_save_report_to_file(report)
         if fallback_path:
             self._last_local_report_path = fallback_path
             self._last_local_report_error = None
-            logger.warning("回退保存本地报告成功: %s", fallback_path)
+            logger.warning("Fallback local report save succeeded: %s", fallback_path)
             return fallback_path
         if self._last_local_report_error is None:
             self._last_local_report_error = "fallback local report save failed"
@@ -3923,10 +4506,10 @@ class StockAnalysisPipeline:
             filename = filename or cls._default_report_filename()
             filepath = reports_dir / filename
             filepath.write_text(content, encoding='utf-8')
-            logger.info("决策仪表盘日报已回退写入: %s", filepath)
+            logger.info("Decision dashboard daily report fallback written: %s", filepath)
             return str(filepath)
         except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.error("回退写入报告失败: %s", exc)
+            logger.error("Fallback report write failed: %s", exc)
             return None
 
     def _send_notifications(
@@ -3937,9 +4520,9 @@ class StockAnalysisPipeline:
     ) -> None:
         """
         发送分析结果通知
-        
+
         生成决策仪表盘格式的报告
-        
+
         Args:
             results: 分析结果列表
             skip_push: 是否跳过推送（仅保存到本地，用于单股推送模式）
@@ -3947,9 +4530,9 @@ class StockAnalysisPipeline:
         noise_decision = None
         noise_finalized = False
         try:
-            logger.info("生成决策仪表盘日报...")
+            logger.info("Generating decision dashboard daily report...")
             report = self._generate_aggregate_report(results, report_type)
-            
+
             # 跳过推送（单股推送模式 / 合并模式：报告已由 _save_local_report 保存）
             if skip_push:
                 notification_run = self._build_notification_run_snapshot(
@@ -3969,7 +4552,7 @@ class StockAnalysisPipeline:
                     notification_run=notification_run,
                 )
                 return
-            
+
             # 推送通知
             if self.notifier.is_available():
                 channels = self.notifier.get_available_channels()
@@ -3983,7 +4566,7 @@ class StockAnalysisPipeline:
                         return bool(send_func()), None
                     except Exception as e:
                         logger.exception(
-                            "通知渠道 %s 推送异常，继续尝试其他渠道: %s",
+                            "Notification channel %s raised an error, continuing with remaining channels: %s",
                             channel_label,
                             e,
                         )
@@ -4028,10 +4611,10 @@ class StockAnalysisPipeline:
                     if not send_context:
                         _record_channel_result("__context__", False)
                     if send_context:
-                        logger.info("决策仪表盘推送成功")
+                        logger.info("Decision dashboard push succeeded")
                     else:
-                        logger.warning("决策仪表盘推送失败")
-                    logger.info("交互式消息上下文回复模式：已跳过静态通知渠道")
+                        logger.warning("Decision dashboard push failed")
+                    logger.info("Interactive context-reply mode: skipped static notification channels")
                     return
 
                 if channels and hasattr(self.notifier, "evaluate_noise_control"):
@@ -4102,12 +4685,13 @@ class StockAnalysisPipeline:
                     image_bytes = markdown_to_image(report, **image_kwargs)
                     if image_bytes:
                         logger.info(
-                            "Markdown 已转换为图片，将向 %s 发送图片",
+                            "Markdown converted to image; sending image to %s",
                             [ch.value for ch in non_wechat_channels_needing_image],
                         )
                     else:
                         logger.warning(
-                            "Markdown 转图片失败，将回退为文本发送。请检查 MARKDOWN_TO_IMAGE_CHANNELS 配置并安装 %s",
+                            "Markdown-to-image conversion failed, falling back to text. "
+                            "Check MARKDOWN_TO_IMAGE_CHANNELS and install %s",
                             _get_md2img_hint(),
                         )
 
@@ -4119,8 +4703,8 @@ class StockAnalysisPipeline:
                             dashboard_content = self.notifier.generate_brief_report(results)
                         else:
                             dashboard_content = self.notifier.generate_wechat_dashboard(results)
-                        logger.info(f"企业微信仪表盘长度: {len(dashboard_content)} 字符")
-                        logger.debug(f"企业微信推送内容:\n{dashboard_content}")
+                        logger.info(f"WeChat Work dashboard length: {len(dashboard_content)} chars")
+                        logger.debug(f"WeChat Work push content:\n{dashboard_content}")
                         wechat_image_bytes = None
                         if NotificationChannel.WECHAT in channels_needing_image:
                             wechat_image_kwargs: Dict[str, Any] = {
@@ -4134,7 +4718,8 @@ class StockAnalysisPipeline:
                             )
                             if wechat_image_bytes is None:
                                 logger.warning(
-                                    "企业微信 Markdown 转图片失败，将回退为文本发送。请检查 MARKDOWN_TO_IMAGE_CHANNELS 配置并安装 %s",
+                                    "WeChat Work Markdown-to-image conversion failed, falling back to text. "
+                                    "Check MARKDOWN_TO_IMAGE_CHANNELS and install %s",
                                     _get_md2img_hint(),
                                 )
                         use_image = self.notifier._should_use_image_for_channel(
@@ -4408,7 +4993,7 @@ class StockAnalysisPipeline:
                             channel_error,
                         )
                     else:
-                        logger.warning(f"未知通知渠道: {channel}")
+                        logger.warning(f"Unknown notification channel: {channel}")
 
                 has_targeted_channels = bool(channels)
                 success = wechat_success or non_wechat_success or send_context
@@ -4426,9 +5011,9 @@ class StockAnalysisPipeline:
                     self.notifier.release_noise_control(noise_decision)
                     noise_finalized = True
                 if success:
-                    logger.info("决策仪表盘推送成功")
+                    logger.info("Decision dashboard push succeeded")
                 else:
-                    logger.warning("决策仪表盘推送失败")
+                    logger.warning("Decision dashboard push failed")
                 if not has_targeted_channels and not send_context:
                     channel_label = ",".join(channel.value for channel in channels) or "report"
                     notification_run = self._build_notification_run_snapshot(
@@ -4462,8 +5047,8 @@ class StockAnalysisPipeline:
                     results=results,
                     notification_run=notification_run,
                 )
-                logger.info("通知渠道未配置，跳过推送")
-                
+                logger.info("No notification channels configured, skipping push")
+
         except Exception as e:
             notification_run = self._build_notification_run_snapshot(
                 channel="report",
@@ -4488,7 +5073,7 @@ class StockAnalysisPipeline:
             ):
                 self.notifier.release_noise_control(noise_decision)
             import traceback
-            logger.error(f"发送通知失败: {e}\n{traceback.format_exc()}")
+            logger.error(f"Failed to send notification: {e}\n{traceback.format_exc()}")
 
     def _generate_aggregate_report(
         self,

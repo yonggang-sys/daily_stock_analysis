@@ -1,3 +1,5 @@
+import type { UiLanguage } from '../../i18n/uiText';
+
 export type ChannelProtocol = 'openai' | 'deepseek' | 'gemini' | 'anthropic' | 'vertex_ai' | 'ollama';
 export type LLMProviderCapability =
   | 'openai-compatible'
@@ -100,21 +102,14 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     ],
   },
   {
-    channelId: 'aihubmix',
-    label: 'AIHubmix（聚合平台）',
-    protocol: 'openai',
-    baseUrl: 'https://aihubmix.com/v1',
-    placeholderModels: 'gpt-6.1-sol,claude-sonnet-4-6,gemini-3.6-flash',
-    capabilities: ['openai-compatible', 'aggregator'],
-    officialSources: [{ label: 'AIHubmix', url: 'https://inferera.com/?aff=CfMq' }],
-  },
-  {
     channelId: 'deepseek',
     label: 'DeepSeek 官方',
     protocol: 'deepseek',
     baseUrl: 'https://api.deepseek.com',
-    placeholderModels: 'deepseek-v4-flash,deepseek-v4-pro',
+    placeholderModels: 'deepseek-flash,deepseek-v4-pro',
     capabilities: ['official-api', 'openai-compatible'],
+    configHint:
+      '推荐使用官方当前模型名 deepseek-flash（也可搭配 deepseek-v4-pro）；旧名 deepseek-v4-flash 已退役，仅作为兼容别名临时转发。',
     officialSources: [{ label: 'DeepSeek API Docs', url: 'https://api-docs.deepseek.com/' }],
   },
   {
@@ -122,7 +117,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: '通义千问（Dashscope）',
     protocol: 'openai',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    placeholderModels: 'qwen3.6-plus,qwen3.6-flash',
+    placeholderModels: 'qwen3.7-plus,qwen3.7-flash',
     capabilities: ['openai-compatible', 'model-discovery'],
     officialSources: [
       { label: 'DashScope Text Generation', url: 'https://help.aliyun.com/zh/model-studio/text-generation-model/' },
@@ -133,7 +128,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: '智谱 GLM',
     protocol: 'openai',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    placeholderModels: 'glm-5.1,glm-4.7-flash',
+    placeholderModels: 'glm-5.3,glm-5.3-flash',
     capabilities: ['openai-compatible'],
     officialSources: [{ label: 'Zhipu Model Overview', url: 'https://docs.bigmodel.cn/cn/guide/start/model-overview' }],
   },
@@ -142,7 +137,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'Moonshot（月之暗面）',
     protocol: 'openai',
     baseUrl: 'https://api.moonshot.cn/v1',
-    placeholderModels: 'kimi-k2.6,kimi-k2.5',
+    placeholderModels: 'kimi-k3.1-pro,kimi-k3',
     capabilities: ['openai-compatible'],
     officialSources: [{ label: 'Kimi Platform Docs', url: 'https://platform.kimi.com/docs/models' }],
   },
@@ -163,7 +158,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: '火山方舟（豆包）',
     protocol: 'openai',
     baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
-    placeholderModels: 'doubao-seed-1-6-251015,doubao-seed-1-6-thinking-251015',
+    placeholderModels: 'doubao-seed-2-1-lite-260915,doubao-seed-2-1-pro-260915',
     capabilities: ['openai-compatible'],
     configHint: '确认在线推理 endpoint / region 与 Coding Plan 专用入口不要混用。',
     officialSources: [
@@ -210,7 +205,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'Gemini 官方',
     protocol: 'gemini',
     baseUrl: '',
-    placeholderModels: 'gemini-3.6-flash,gemini-3.5-flash-lite',
+    placeholderModels: 'gemini-4-hydrogen,gemini-3.5-flash-lite',
     capabilities: ['official-api', 'vision'],
     officialSources: [{ label: 'Gemini Models', url: 'https://ai.google.dev/gemini-api/docs/models' }],
   },
@@ -219,7 +214,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'Anthropic 官方',
     protocol: 'anthropic',
     baseUrl: '',
-    placeholderModels: 'claude-sonnet-4-6,claude-opus-4-7',
+    placeholderModels: 'claude-sonnet-5-5,claude-opus-5-5',
     capabilities: ['official-api'],
     officialSources: [
       { label: 'Anthropic Models', url: 'https://docs.anthropic.com/en/docs/about-claude/models/all-models' },
@@ -230,7 +225,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'OpenAI 官方',
     protocol: 'openai',
     baseUrl: 'https://api.openai.com/v1',
-    placeholderModels: 'gpt-6.1-sol,gpt-6.1-terra',
+    placeholderModels: 'gpt-6.2-sol,gpt-6.1-terra',
     capabilities: ['official-api', 'openai-compatible', 'model-discovery'],
     officialSources: [{ label: 'OpenAI Models', url: 'https://platform.openai.com/docs/models' }],
   },
@@ -243,6 +238,15 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     capabilities: ['local-runtime'],
     configHint: '需要本机、Docker 或 self-hosted runner 能访问 Ollama 服务。',
     officialSources: [{ label: 'Ollama API', url: 'https://github.com/ollama/ollama/blob/main/docs/api.md' }],
+  },
+  {
+    channelId: 'aihubmix',
+    label: 'AIHubmix（聚合平台）',
+    protocol: 'openai',
+    baseUrl: 'https://aihubmix.com/v1',
+    placeholderModels: 'gpt-6.1-sol,claude-sonnet-4-6,gemini-3.6-flash',
+    capabilities: ['openai-compatible', 'aggregator'],
+    officialSources: [{ label: 'AIHubmix', url: 'https://inferera.com/?aff=CfMq' }],
   },
   {
     channelId: 'anspire',
@@ -288,10 +292,147 @@ export function isKnownProviderTemplate(channelId: string): boolean {
 }
 
 export const MODEL_PLACEHOLDERS_BY_PROTOCOL: Record<ChannelProtocol, string> = {
-  openai: 'gpt-6.1-sol,qwen3.6-plus',
-  deepseek: 'deepseek-v4-flash,deepseek-v4-pro',
-  gemini: 'gemini-3.6-flash,gemini-3.5-flash-lite',
-  anthropic: 'claude-sonnet-4-6,claude-opus-4-7',
-  vertex_ai: 'gemini-3.6-flash',
+  openai: 'gpt-6.2-sol,qwen3.7-plus',
+  deepseek: 'deepseek-flash,deepseek-v4-pro',
+  gemini: 'gemini-4-hydrogen,gemini-3.5-flash-lite',
+  anthropic: 'claude-sonnet-5-5,claude-opus-5-5',
+  vertex_ai: 'gemini-4-hydrogen',
   ollama: 'llama3.2,qwen2.5',
 };
+
+const EN_CAPABILITY_LABELS: Record<LLMProviderCapability, { label: string; hint: string }> = {
+  'openai-compatible': {
+    label: 'OpenAI Compatible',
+    hint: 'Configure Base URL as an OpenAI-compatible endpoint without appending /chat/completions.',
+  },
+  aggregator: {
+    label: 'Aggregator',
+    hint: 'Model availability, routing, and pricing may vary by account permissions and platform policy.',
+  },
+  'official-api': {
+    label: 'Official API',
+    hint: 'Uses the provider official protocol or official compatible endpoint.',
+  },
+  'model-discovery': {
+    label: 'Model Discovery',
+    hint: 'Supports querying /models to fetch available models; actual results still depend on account permissions and API Key.',
+  },
+  vision: {
+    label: 'Vision Hint',
+    hint: 'Template indicates this provider is commonly used for Vision workflows; actual model capabilities depend on your account and model list.',
+  },
+  'local-runtime': {
+    label: 'Local Runtime',
+    hint: 'Requires the current runtime environment to reach the local service endpoint.',
+  },
+};
+
+const EN_TEMPLATE_LABELS: Record<string, string> = {
+  modelflare: 'Modelflare (Aggregator)',
+  x6ai: 'x6.ai (Aggregator)',
+  deepseek: 'DeepSeek Official',
+  dashscope: 'Qwen (DashScope)',
+  zhipu: 'Zhipu GLM',
+  moonshot: 'Moonshot (Kimi)',
+  minimax: 'MiniMax Official',
+  volcengine: 'Volcengine Ark (Doubao)',
+  siliconflow: 'SiliconFlow',
+  openrouter: 'OpenRouter',
+  requesty: 'Requesty',
+  gemini: 'Gemini Official',
+  anthropic: 'Anthropic Official',
+  openai: 'OpenAI Official',
+  ollama: 'Ollama (Local)',
+  aihubmix: 'AIHubmix (Aggregator)',
+  anspire: 'Anspire Open',
+  custom: 'Custom Channel',
+};
+
+const EN_TEMPLATE_CONFIG_HINTS: Record<string, string> = {
+  modelflare:
+    'The API Key routing group must support your selected models; verify exact model IDs in the Modelflare console or via Fetch Models. Leaving Base URL blank defaults to /v1 and can be overridden without appending /chat/completions.',
+  x6ai: 'Use "Fetch Models" to query model IDs available to your account, then select models and test the connection; refer to the x6.ai console for actual capabilities and pricing.',
+  deepseek:
+    'Recommended current Flash model ID is deepseek-flash (optionally alongside deepseek-v4-pro); legacy deepseek-v4-flash is retired and only accepted temporarily for compatibility.',
+  volcengine: 'Ensure the online inference endpoint/region is not mixed up with dedicated Coding Plan endpoints.',
+  siliconflow: 'Model list and model visibility depend on account permissions and your API Key.',
+  openrouter: 'Model list and model visibility depend on account permissions and your API Key.',
+  requesty: 'Model list and model visibility depend on account permissions and your API Key; for the EU region, set Base URL to https://router.eu.requesty.ai/v1.',
+  ollama: 'Requires the local machine, Docker container, or self-hosted runner to reach the Ollama service.',
+  anspire:
+    'The same ANSPIRE_API_KEYS can be reused for both search and LLM channels. These models and gateway are configuration examples; verify availability against your account permissions and console, and click "Test Connection" first.',
+};
+
+const EN_TEMPLATE_REGISTRATION_LABELS: Record<string, string> = {
+  modelflare: 'Sign up for Modelflare',
+  x6ai: 'Sign up for x6.ai',
+};
+
+const EN_OFFICIAL_SOURCE_LABELS: Record<string, string> = {
+  'Modelflare 专属注册': 'Modelflare Exclusive Sign-up',
+  'x6.ai 专属注册': 'x6.ai Exclusive Sign-up',
+  'x6.ai API 文档': 'x6.ai API Docs',
+  'x6.ai 模型列表': 'x6.ai Model List',
+};
+
+export function getProviderCapabilityMeta(
+  capability: LLMProviderCapability,
+  language: UiLanguage,
+): { label: string; hint: string } {
+  if (language === 'en') {
+    return EN_CAPABILITY_LABELS[capability] ?? LLM_PROVIDER_CAPABILITY_LABELS[capability];
+  }
+  return LLM_PROVIDER_CAPABILITY_LABELS[capability];
+}
+
+export function getProviderTemplateLabel(
+  template: LLMProviderTemplate,
+  language: UiLanguage,
+): string {
+  if (language === 'en') {
+    return EN_TEMPLATE_LABELS[template.channelId] ?? template.label;
+  }
+  return template.label;
+}
+
+export function getProviderTemplateConfigHint(
+  template: LLMProviderTemplate,
+  language: UiLanguage,
+): string | undefined {
+  if (!template.configHint) {
+    return undefined;
+  }
+  if (language === 'en') {
+    return EN_TEMPLATE_CONFIG_HINTS[template.channelId] ?? template.configHint;
+  }
+  return template.configHint;
+}
+
+export function getProviderTemplateRegistration(
+  template: LLMProviderTemplate,
+  language: UiLanguage,
+): { label: string; url: string } | undefined {
+  if (!template.registration) {
+    return undefined;
+  }
+  if (language === 'en') {
+    return {
+      ...template.registration,
+      label: EN_TEMPLATE_REGISTRATION_LABELS[template.channelId] ?? template.registration.label,
+    };
+  }
+  return template.registration;
+}
+
+export function getProviderTemplateOfficialSources(
+  template: LLMProviderTemplate,
+  language: UiLanguage,
+): Array<{ label: string; url: string }> {
+  if (language === 'en') {
+    return template.officialSources.map((source) => ({
+      ...source,
+      label: EN_OFFICIAL_SOURCE_LABELS[source.label] ?? source.label,
+    }));
+  }
+  return template.officialSources;
+}

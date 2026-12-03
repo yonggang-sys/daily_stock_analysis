@@ -22,7 +22,7 @@ import re
 import time
 import threading
 import contextvars
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -43,6 +43,12 @@ from src.agent.tools.execution import (
     serialize_tool_result,
 )
 from src.agent.stock_scope import StockScope
+from src.core.stock_execution_context import (
+    get_current_stock_cancellation,
+    raise_if_stock_cancelled,
+    stock_child_thread_pool,
+    track_stock_worker_abandonment,
+)
 from src.llm.usage import should_persist_usage_telemetry
 from src.utils.data_processing import normalize_report_signal_attribution
 from src.storage import persist_llm_usage as _persist_usage
@@ -53,6 +59,7 @@ __all__ = [
     "RunLoopResult",
     "parse_dashboard_json",
     "run_agent_loop",
+    "sanitize_non_finite_floats",
     "serialize_tool_result",
     "try_parse_json",
     "_build_tool_cache_key",
@@ -78,6 +85,7 @@ _THINKING_TOOL_LABELS: Dict[str, str] = {
     "analyze_pattern": "K线形态识别",
     "get_volume_analysis": "量能分析",
     "calculate_ma": "均线计算",
+    "calculate_quant_factors": "量化多因子计算",
     "get_skill_backtest_summary": "技能回测概览",
     "get_strategy_backtest_summary": "策略回测概览",
     "get_stock_backtest_summary": "个股回测数据",
@@ -101,6 +109,7 @@ class RunLoopResult:
     models_used: List[str] = field(default_factory=list)
     error: Optional[str] = None
     failure_reason: Optional[StageFailureReason] = None
+    finish_reason: Optional[str] = None
     # Raw messages list at the end of the loop (callers may want to persist)
     messages: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -114,6 +123,67 @@ class RunLoopResult:
 # Helpers
 # ============================================================
 
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
+def _is_truncated_finish_reason(finish_reason: Any) -> bool:
+    """Return True when the provider stop/finish reason indicates output truncation."""
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.strip().lower() in _TRUNCATED_FINISH_REASONS
+
+
+def sanitize_non_finite_floats(value: Any) -> Any:
+    """Iteratively replace NaN/Infinity floats with None without hitting Python recursion limits."""
+    root = [value]
+    active_ids: set[int] = set()
+    stack: List[tuple[str, Any, Any, Any]] = [("SET", root, 0, value)]
+    while stack:
+        action, parent, key, current = stack.pop()
+        if action == "EXIT":
+            active_ids.discard(parent)
+            continue
+        if action == "BUILD_TUPLE":
+            parent[key] = tuple(current)
+            active_ids.discard(id(current))
+            continue
+
+        if isinstance(current, float):
+            parent[key] = current if math.isfinite(current) else None
+        elif isinstance(current, dict):
+            obj_id = id(current)
+            if obj_id in active_ids:
+                parent[key] = None
+                continue
+            active_ids.add(obj_id)
+            cloned_dict = dict(current)
+            parent[key] = cloned_dict
+            stack.append(("EXIT", obj_id, None, None))
+            for child_key, child_val in cloned_dict.items():
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", cloned_dict, child_key, child_val))
+        elif isinstance(current, list):
+            obj_id = id(current)
+            if obj_id in active_ids:
+                parent[key] = None
+                continue
+            active_ids.add(obj_id)
+            cloned_list = list(current)
+            parent[key] = cloned_list
+            stack.append(("EXIT", obj_id, None, None))
+            for idx, child_val in enumerate(cloned_list):
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", cloned_list, idx, child_val))
+        elif isinstance(current, tuple):
+            staging = list(current)
+            active_ids.add(id(staging))
+            stack.append(("BUILD_TUPLE", parent, key, staging))
+            for idx, child_val in enumerate(staging):
+                if isinstance(child_val, (float, dict, list, tuple)):
+                    stack.append(("SET", staging, idx, child_val))
+    return root[0]
+
+
 def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     """Extract and parse a Decision Dashboard JSON from agent text.
 
@@ -123,7 +193,7 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     3. ``json_repair`` library
     4. Brace-delimited substring
     """
-    if not content:
+    if not isinstance(content, str) or not content:
         return None
 
     from json_repair import repair_json
@@ -165,11 +235,55 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+_SENTIMENT_SCORE_STR_RE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:分|%|点|점|pts?|points?|/100)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_dashboard_sentiment_score(value: Any) -> Optional[int]:
+    """Parse a finite integer dashboard sentiment score within [0, 100]."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, int):
+            return value if 0 <= value <= 100 else None
+        return int(value) if math.isfinite(value) and 0.0 <= value <= 100.0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except OverflowError:
+            return None
+        except ValueError:
+            match = _SENTIMENT_SCORE_STR_RE.match(text)
+            if not match:
+                return None
+            try:
+                num = float(match.group(1))
+            except (OverflowError, ValueError):
+                return None
+        return int(num) if math.isfinite(num) and 0.0 <= num <= 100.0 else None
+    return None
+
+
 def _finalize_dashboard_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize reserved fields before running normal dashboard normalization."""
     sanitized = sanitize_agent_dashboard_payload(payload)
+    sanitized = sanitize_non_finite_floats(sanitized)
+    if "sentiment_score" in sanitized:
+        if _parse_dashboard_sentiment_score(sanitized.get("sentiment_score")) is None:
+            sanitized["sentiment_score"] = None
+    nested_dashboard = sanitized.get("dashboard")
+    if isinstance(nested_dashboard, dict) and "sentiment_score" in nested_dashboard:
+        if _parse_dashboard_sentiment_score(nested_dashboard.get("sentiment_score")) is None:
+            nested_copy = dict(nested_dashboard)
+            nested_copy["sentiment_score"] = None
+            sanitized["dashboard"] = nested_copy
     normalize_report_signal_attribution(sanitized)
-    return sanitized
+    return sanitize_non_finite_floats(sanitized)
 
 
 def try_parse_json(text: str) -> Optional[Dict[str, Any]]:
@@ -184,7 +298,7 @@ def try_parse_json(text: str) -> Optional[Dict[str, Any]]:
     This is the shared utility that all agent ``post_process`` methods
     should use instead of duplicating the same logic.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
 
     candidates: List[str] = []
@@ -456,11 +570,13 @@ def run_agent_loop(
             progress_callback(stream_event("thinking", step=step + 1, message=thinking_msg))
 
         # --- LLM call ---
+        raise_if_stock_cancelled()
         response = llm_adapter.call_with_tools(
             messages,
             tool_decls,
             timeout=remaining_timeout,
         )
+        raise_if_stock_cancelled()
         provider_used = response.provider
         total_tokens += (response.usage or {}).get("total_tokens", 0)
         m = getattr(response, "model", "") or response.provider
@@ -481,6 +597,46 @@ def run_agent_loop(
                 total_tokens=total_tokens,
                 provider_used=provider_used,
                 models_used=models_used,
+                messages=messages,
+            ))
+
+        raw_finish_reason = getattr(response, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
+        if response.provider != "error" and _is_truncated_finish_reason(finish_reason):
+            if response.tool_calls:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}) "
+                    f"with {len(response.tool_calls)} unfinished tool call(s); "
+                    "refusing to execute partial tool call(s)."
+                )
+            else:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}); "
+                    "final answer is incomplete."
+                )
+            logger.warning(
+                "Agent step %d/%d stopped due to truncated LLM response "
+                "(finish_reason=%s, tool_calls=%d)",
+                step + 1,
+                max_steps,
+                finish_reason,
+                len(response.tool_calls or []),
+            )
+            return _finish(RunLoopResult(
+                success=False,
+                content="",
+                tool_calls_log=tool_calls_log,
+                total_steps=step + 1,
+                total_tokens=total_tokens,
+                provider=provider_used,
+                models_used=models_used,
+                error=trunc_error,
+                failure_reason=StageFailureReason.STAGE_FAILURE,
+                finish_reason=finish_reason,
                 messages=messages,
             ))
 
@@ -569,7 +725,7 @@ def run_agent_loop(
             if progress_callback:
                 progress_callback(stream_event("generating", step=step + 1, message="正在生成最终分析..."))
 
-            final_content = response.content or ""
+            final_content = response.content if isinstance(response.content, str) else ""
             is_error = response.provider == "error"
 
             return _finish(RunLoopResult(
@@ -582,6 +738,7 @@ def run_agent_loop(
                 models_used=models_used,
                 error=final_content if is_error else None,
                 failure_reason=(StageFailureReason.STAGE_FAILURE if is_error else None),
+                finish_reason=finish_reason,
                 messages=messages,
             ))
 
@@ -733,6 +890,7 @@ def _execute_tools(
     """
 
     def _exec_single(tc_item):
+        raise_if_stock_cancelled()
         return execute_runner_tool_call(
             tool_call=tc_item,
             tool_registry=tool_registry,
@@ -771,6 +929,9 @@ def _execute_tools(
             "success": success, "duration": dur, "result_length": len(result_str),
             "cached": cached,
         }
+        call_id = getattr(tc_item, "id", None)
+        if call_id:
+            log_entry["tool_call_id"] = call_id
         if timed_out:
             log_entry["timeout"] = True
         if guard_result is not None:
@@ -801,7 +962,9 @@ def _execute_tools(
         _record(plan[0][0], timed_out=False, out=_exec_single(plan[0][0]))
         return results
 
-    pool = ThreadPoolExecutor(max_workers=min(len(plan), 5))
+    abandoned_tools = threading.Event()
+    pool = stock_child_thread_pool(min(len(plan), 5), "agent-tool", abandon_workers_when=abandoned_tools)
+    stock_token = get_current_stock_cancellation()
     futures: Dict[Any, Any] = {}
     cancel_of: Dict[Any, threading.Event] = {}
     # ``deadline_of`` maps a Future to a single-element holder list; the worker
@@ -820,9 +983,11 @@ def _execute_tools(
             ctx = contextvars.copy_context()
             ctx.run(TOOL_CANCEL_EVENT.set, cancel_event)
             deadline_holder: List[Optional[float]] = [None]
-            fut = pool.submit(
-                ctx.run, _exec_with_deadline, tc, per_tool_timeout, deadline_holder,
-            )
+            if stock_token is not None:
+                # A reusable pool thread follows the pool's lifetime. Work
+                # spawned by this call follows the individual tool lifetime.
+                ctx.run(track_stock_worker_abandonment, cancel_event)
+            fut = pool.submit(ctx.run, _exec_with_deadline, tc, per_tool_timeout, deadline_holder)
             futures[fut] = tc
             cancel_of[fut] = cancel_event
             timeout_of[fut] = per_tool_timeout or 0.0
@@ -836,6 +1001,7 @@ def _execute_tools(
         pending = set(futures)
 
         while pending:
+            raise_if_stock_cancelled()
             now = time.monotonic()
             deadlines = []
             for f in pending:
@@ -858,7 +1024,10 @@ def _execute_tools(
                 # out, so block until a call completes (efficient for the default
                 # no-timeout path).
                 wait_timeout = None
+            if stock_token is not None:
+                wait_timeout = min(wait_timeout, 0.05) if wait_timeout is not None else 0.05
             done, _ = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+            raise_if_stock_cancelled()
             for fut in done:
                 pending.discard(fut)
                 _record(futures[fut], timed_out=False, out=fut.result())
@@ -875,6 +1044,7 @@ def _execute_tools(
                 pending.discard(fut)
                 cancel_of[fut].set()
                 timeout_triggered = True
+                fut.cancel()
                 timeout_s = timeout_of.get(fut) or (tool_wait_timeout_seconds or 0.0)
                 logger.warning(
                     "Tool '%s' timed out after %.2fs at step %d",
@@ -882,8 +1052,14 @@ def _execute_tools(
                 )
                 _record(futures[fut], timed_out=True, timeout_s=timeout_s)
     finally:
+        for fut, cancel_event in cancel_of.items():
+            if not fut.done():
+                cancel_event.set()
+                timeout_triggered = True
         # Do not wait when a timeout fired — the timed-out handler may still be
         # running in a worker and would otherwise block this call indefinitely.
+        if timeout_triggered:
+            abandoned_tools.set()
         pool.shutdown(wait=not timeout_triggered, cancel_futures=True)
 
     return results

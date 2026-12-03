@@ -47,7 +47,8 @@ def test_github_api_review_data_treats_patch_as_data(monkeypatch):
     assert files == ['src/example.py', 'docs/guide.md', 'assets/chart.png']
     assert 'diff --git a/src/example.py b/src/example.py' in diff
     assert '--- /dev/null\n+++ b/docs/guide.md' in diff
-    assert 'assets/chart.png' not in diff
+    assert 'Review path filter omitted changed files' in diff
+    assert 'assets/chart.png' in diff
     assert truncated is False
 
 
@@ -63,6 +64,22 @@ def test_github_api_review_data_marks_missing_text_patch(monkeypatch):
 
     assert files == ['README.md']
     assert 'Patch unavailable from GitHub API' in diff
+    assert truncated is False
+
+
+def test_local_review_data_marks_filtered_paths(monkeypatch):
+    monkeypatch.delenv('AI_REVIEW_SOURCE', raising=False)
+    responses = iter([
+        'diff --git a/setup.cfg b/setup.cfg\n+changed',
+        'setup.cfg\n.dockerignore',
+    ])
+    monkeypatch.setattr(ai_review, 'run_git', lambda _args: next(responses))
+
+    diff, files, truncated = ai_review.get_review_data()
+
+    assert files == ['setup.cfg', '.dockerignore']
+    assert 'Review path filter omitted changed files' in diff
+    assert '.dockerignore' in diff
     assert truncated is False
 
 
@@ -325,27 +342,21 @@ def test_event_payload_unreadable_file_logs_oserror(monkeypatch, tmp_path, capsy
     """When the event payload file exists but cannot be read, _event_payload()
     preserves the empty-payload degradation but logs the OSError-derived
     exception class and the source path (regression for issue #2070)."""
-    # Make a file and strip read permissions so open() raises PermissionError
-    # (a subclass of OSError). Skip on platforms where chmod is a no-op for
-    # the current user.
     unreadable = tmp_path / 'event.json'
-    unreadable.write_text('{"pull_request": {"number": 1}}', encoding='utf-8')
-    unreadable.chmod(0o000)
-
+    unreadable.touch()
     monkeypatch.setenv('GITHUB_EVENT_PATH', str(unreadable))
 
-    try:
-        payload = ai_review._event_payload()
-    finally:
-        unreadable.chmod(0o600)
+    def deny_read(path, *_args, **_kwargs):
+        assert path == str(unreadable)
+        raise PermissionError('fixture denies reading the event file')
 
-    # If the test runner is root (chmod is a no-op), skip the assertion:
-    # the file may actually be readable on such hosts. Either way it must
-    # not raise.
-    if payload == {}:
-        captured = capsys.readouterr()
-        assert '事件载荷读取失败' in captured.out
-        assert str(unreadable) in captured.out
+    # Mock the file read error, not _event_payload's recovery and logging.
+    monkeypatch.setattr(ai_review, 'open', deny_read, raising=False)
+
+    assert ai_review._event_payload() == {}
+    captured = capsys.readouterr()
+    assert '事件载荷读取失败 (PermissionError)' in captured.out
+    assert str(unreadable) in captured.out
 
 
 def test_event_payload_invalid_json_logs_parse_error(monkeypatch, tmp_path, capsys):
@@ -426,3 +437,137 @@ def test_pull_request_number_failure_after_bad_event_payload(monkeypatch, tmp_pa
     assert raised, 'Expected RuntimeError when PR number cannot be derived'
     captured = capsys.readouterr()
     assert '事件载荷 JSON 解析失败' in captured.out
+
+
+def test_build_prompt_forbids_whole_pr_merge_verdict_when_truncated():
+    prompt = ai_review.build_prompt(
+        'diff --git a/foo.py b/foo.py\n+x = 1',
+        ['foo.py', 'bar.py'],
+        True,
+        'chore: test',
+        'body',
+        'evidence',
+    )
+    assert '不得对整个 PR 给出“可合入”结论' in prompt
+
+
+def test_build_prompt_forbids_whole_pr_merge_verdict_for_filtered_path():
+    prompt = ai_review.build_prompt(
+        '@@ Review path filter omitted changed files; coverage is incomplete: .dockerignore @@',
+        ['.dockerignore', 'setup.cfg'],
+        False,
+        'chore: test',
+        'body',
+        'evidence',
+    )
+    assert '不得对整个 PR 给出“可合入”结论' in prompt
+    assert '覆盖不完整' in prompt
+
+
+def test_load_review_guidance_falls_back_when_skill_missing_in_legacy_checkout(tmp_path):
+    guidance = ai_review._load_review_guidance(tmp_path)
+    assert guidance == ai_review._FALLBACK_REVIEW_GUIDANCE
+
+
+def test_review_guidance_uses_compact_automation_excerpt():
+    guidance = ai_review._load_review_guidance(ROOT)
+
+    assert len(guidance) <= ai_review.MAX_GUIDANCE_LENGTH
+    assert 'gh pr view' not in guidance
+    assert '14 维' in guidance
+
+
+def test_build_prompt_marks_truncated_file_list_as_incomplete():
+    prompt = ai_review.build_prompt(
+        'diff --git a/foo.py b/foo.py\n+x = 1',
+        ['file.py'] * (ai_review.MAX_PROMPT_FILES_LENGTH // len('file.py, ') + 10),
+        False,
+        'chore: test',
+        'body',
+        'evidence',
+    )
+
+    assert '文件清单已截断' in prompt
+    assert '不得对整个 PR 给出“可合入”结论' in prompt
+
+
+def test_review_with_openai_uses_native_httpx_without_openai_sdk(monkeypatch):
+    import sys
+    import httpx
+
+    captured = []
+    orig_client = httpx.Client
+
+    def _mock_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: (
+                captured.append(req),
+                httpx.Response(200, json={"choices": [{"message": {"content": "REVIEW_OK"}}]}),
+            )[1]
+        )
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-review-test-1234")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setattr(httpx, "Client", _mock_client)
+
+    result = ai_review.review_with_openai("sample diff prompt")
+    assert result == "REVIEW_OK"
+    assert len(captured) == 1
+    assert str(captured[0].url) == "https://relay.example/v1/chat/completions"
+    assert captured[0].headers["authorization"] == "Bearer sk-review-test-1234"
+    assert "openai" not in sys.modules
+
+
+def test_review_with_openai_default_uses_gpt_62_request_params(monkeypatch):
+    import json
+    import httpx
+
+    def respond(request):
+        assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+        assert json.loads(request.content) == {
+            "model": "gpt-6.2-sol",
+            "messages": [{"role": "user", "content": "sample diff prompt"}],
+            "max_completion_tokens": 4000,
+            "reasoning_effort": "low",
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": "REVIEW_OK"}}]})
+
+    client_factory = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kwargs: client_factory(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-review-test")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    assert ai_review.review_with_openai("sample diff prompt") == "REVIEW_OK"
+
+
+def test_review_with_openai_sanitizes_origin_and_redirect_logs(monkeypatch, capsys):
+    import httpx
+
+    orig_client = httpx.Client
+
+    def _mock_redirect_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: httpx.Response(
+                302,
+                headers={"Location": "https://signed.example/secret?sig=TOPSECRET999"},
+            )
+        )
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-review-test-1234")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://user:pass999@relay.example/v1?token=QSECRET")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setattr(httpx, "Client", _mock_redirect_client)
+
+    result = ai_review.review_with_openai("sample diff prompt")
+    assert result is None
+    out = capsys.readouterr().out
+    assert "https://relay.example" in out
+    assert "pass999" not in out
+    assert "QSECRET" not in out
+    assert "TOPSECRET999" not in out

@@ -1015,6 +1015,12 @@
 .text-purple {
   color: hsl(var(--color-purple));
 }
+.text-price-up {
+  color: var(--home-price-up);
+}
+.text-price-down {
+  color: var(--home-price-down);
+}
 .text-success {
   color: hsl(var(--color-success));
 }
@@ -1337,6 +1343,15 @@ textarea {
     inset 0 1px 0 hsl(0 0% 100% / 0.78),
     0 10px 18px hsl(220 18% 30% / 0.08);
   transform: translateY(-1px);
+}
+
+/* issue #1661（OR-COR-3a68c9f3）：日期回看行的选中态。非分层 .home-subpanel 的
+   border/background 会覆盖 Tailwind @layer 工具类（border-primary/35 等不生效），
+   与 .home-history-item-selected 同模式，用同层专用类表达选中。 */
+.home-subpanel-selected {
+  border-color: var(--home-panel-border-selected);
+  background: var(--home-history-item-selected-bg);
+  box-shadow: var(--home-panel-selected-shadow);
 }
 
 .home-history-item {
@@ -2927,4 +2942,9 @@ textarea {
   .backtest-table-scroll-hint {
     text-align: left;
   }
+}
+
+.num {
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }

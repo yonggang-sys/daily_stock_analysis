@@ -24,9 +24,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 import main
 from src.analyzer import AnalysisResult
@@ -339,6 +336,92 @@ class AnalysisRunMarkerUnitTestCase(unittest.TestCase):
         decision = should_skip_startup_immediate_run(self.config)
         self.assertTrue(decision.skip, decision.reason)
 
+    def test_due_market_review_requires_marker_review_requested(self):
+        # A covered (or empty) stock list must not skip a market review that
+        # today's marker run never requested (e.g. --no-market-review).
+        self._record(market_review_requested=False, market_review_completed=None)
+        decision = should_skip_startup_immediate_run(
+            self.config, expected_stock_codes=[], market_review_due=True
+        )
+        self.assertFalse(decision.skip, decision.reason)
+        self.assertIn("market review", decision.reason)
+
+        # A requested-but-failed review still skips: completeness never
+        # gates, so a failing review cannot resurrect the restart loop.
+        self._record(market_review_requested=True, market_review_completed=False)
+        decision = should_skip_startup_immediate_run(
+            self.config, expected_stock_codes=[], market_review_due=True
+        )
+        self.assertTrue(decision.skip, decision.reason)
+
+    def test_due_market_review_requires_marker_region_coverage(self):
+        # Blocker OR-COR-9af49d45: a review requested for another region
+        # (e.g. this morning's CN review) does not cover a due US review.
+        self._record(
+            market_review_requested=True,
+            market_review_completed=True,
+            market_review_region="cn",
+        )
+        self.assertEqual(
+            self._read_raw_marker()["market_review"]["region"], "cn"
+        )
+        decision = should_skip_startup_immediate_run(
+            self.config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+        self.assertIn("region", decision.reason)
+
+        decision = should_skip_startup_immediate_run(
+            self.config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="cn",
+        )
+        self.assertTrue(decision.skip, decision.reason)
+
+        # A multi-region review covers each of its regions; "both" expands
+        # to every market like the review itself.
+        self._record(
+            market_review_requested=True,
+            market_review_completed=True,
+            market_review_region="cn,us",
+        )
+        decision = should_skip_startup_immediate_run(
+            self.config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertTrue(decision.skip, decision.reason)
+        decision = should_skip_startup_immediate_run(
+            self.config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="both",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+
+    def test_due_market_review_without_marker_region_fails_open(self):
+        # A schema-2 marker written before the region field existed cannot
+        # prove which review ran: execute once (fail-open).
+        self._write_raw_marker(
+            _raw_marker_payload(
+                stock_codes=[],
+                market_review={"requested": True, "completed": True},
+            )
+        )
+        decision = should_skip_startup_immediate_run(
+            self.config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="cn",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+        self.assertIn("region", decision.reason)
+
     def test_gate_requires_covered_superset(self):
         # Blocker OR-COR-9a7cb728: the marker's covered ``stock_codes`` being
         # a strict subset of the currently expected list (e.g. only the CN
@@ -630,7 +713,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             task()
 
             self.assertEqual(fake_analysis.call_count, 0)
-            self.assertIn("启动立即执行已跳过", self._joined_logs())
+            self.assertIn("Startup immediate run skipped", self._joined_logs())
 
     def test_startup_immediate_run_executes_without_marker(self):
         config = self._make_config()
@@ -642,8 +725,8 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             task()
 
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertIn("启动立即执行去重检查通过", self._joined_logs())
-            self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+            self.assertIn("Startup immediate-run dedup check passed", self._joined_logs())
+            self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     def test_second_task_call_is_daily_invocation_and_never_gated(self):
         config = self._make_config()
@@ -655,7 +738,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             # -> skipped by the gate.
             task()
             self.assertEqual(fake_analysis.call_count, 0)
-            self.assertIn("启动立即执行已跳过", self._joined_logs())
+            self.assertIn("Startup immediate run skipped", self._joined_logs())
 
             # Second invocation models the daily scheduled job: it must run
             # even though a matching full marker still exists (the gate flag
@@ -675,7 +758,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             task()
 
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertIn("启动立即执行去重检查通过", self._joined_logs())
+            self.assertIn("Startup immediate-run dedup check passed", self._joined_logs())
             self.assertIn("does not cover", self._joined_logs())
 
     def test_kill_switch_env_disables_the_gate(self):
@@ -691,7 +774,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             # The kill switch must bypass the gate entirely.
             fake_gate.assert_not_called()
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+            self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     def test_no_run_immediately_keeps_gate_inactive(self):
         config = self._make_config()
@@ -708,7 +791,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             # Daily-style invocations never consult the startup gate.
             fake_gate.assert_not_called()
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+            self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     def test_force_run_bypasses_gate_and_executes(self):
         # --force-run is an explicit request for an immediate full run:
@@ -727,8 +810,8 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
 
             fake_gate.assert_not_called()
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertIn("--force-run 指定,跳过启动去重检查", self._joined_logs())
-            self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+            self.assertIn("--force-run specified, skipping startup dedup check", self._joined_logs())
+            self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     def test_cross_market_second_phase_reopens_gate(self):
         # Blocker OR-COR-9a7cb728 (integration, two phases): the morning
@@ -770,8 +853,66 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                     1,
                     "second phase with a not-fully-covered marker must execute",
                 )
-                self.assertIn("启动立即执行去重检查通过", self._joined_logs())
-                self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+                self.assertIn("Startup immediate-run dedup check passed", self._joined_logs())
+                self.assertNotIn("Startup immediate run skipped", self._joined_logs())
+
+    def _run_filtered_out_review_scenario(
+        self, *, marker_review_requested, marker_review_region="us"
+    ):
+        # Blocker OR-COR-9af49d45: on a CN holiday the trading-day filter
+        # drops 600519.SH, leaving an empty expected list, while the US
+        # market review is still due. Today's marker comes from an earlier
+        # AAPL run.
+        config = self._make_config(
+            stock_list=["600519.SH"],
+            trading_day_check_enabled=True,
+            market_review_enabled=True,
+            market_review_region="us",
+        )
+        record_analysis_run_marker(
+            SimpleNamespace(database_path=config.database_path, stock_list=["AAPL"]),
+            scope="full",
+            stock_codes=["AAPL"],
+            market_review_requested=marker_review_requested,
+            market_review_completed=None if not marker_review_requested else True,
+            market_review_region=(
+                marker_review_region if marker_review_requested else None
+            ),
+        )
+        with patch(
+            "src.core.trading_calendar.get_open_markets_today",
+            return_value={"us"},
+        ):
+            with self._patched_schedule_main(
+                config, self._make_args()
+            ) as (task, run_immediately, fake_analysis):
+                self.assertTrue(run_immediately)
+                task()
+                return fake_analysis.call_count
+
+    def test_filtered_out_targets_do_not_skip_unrequested_market_review(self):
+        call_count = self._run_filtered_out_review_scenario(
+            marker_review_requested=False
+        )
+        self.assertEqual(call_count, 1)
+        self.assertIn("Startup immediate-run dedup check passed", self._joined_logs())
+        self.assertNotIn("Startup immediate run skipped", self._joined_logs())
+
+    def test_filtered_out_targets_skip_when_marker_requested_review(self):
+        call_count = self._run_filtered_out_review_scenario(
+            marker_review_requested=True
+        )
+        self.assertEqual(call_count, 0)
+        self.assertIn("Startup immediate run skipped", self._joined_logs())
+
+    def test_filtered_out_targets_do_not_skip_review_of_another_region(self):
+        # Today's marker run reviewed CN only; the due US review must run.
+        call_count = self._run_filtered_out_review_scenario(
+            marker_review_requested=True, marker_review_region="cn"
+        )
+        self.assertEqual(call_count, 1)
+        self.assertIn("Startup immediate-run dedup check passed", self._joined_logs())
+        self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     def _real_config_from_env(self):
         """Build a REAL Config through the production resolution chain.
@@ -830,7 +971,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
             task()
 
             self.assertEqual(fake_analysis.call_count, 1)
-            self.assertNotIn("启动立即执行已跳过", self._joined_logs())
+            self.assertNotIn("Startup immediate run skipped", self._joined_logs())
 
     # -- second-round review blockers (OR-COR-e59aed48 / OR-COR-c4971c31) --
     #
@@ -865,9 +1006,9 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                     "a new Futu position outside the covered marker must re-run",
                 )
                 joined = self._joined_logs()
-                self.assertIn("启动立即执行去重检查通过", joined)
+                self.assertIn("Startup immediate-run dedup check passed", joined)
                 self.assertIn("000001", joined)
-                self.assertNotIn("启动立即执行已跳过", joined)
+                self.assertNotIn("Startup immediate run skipped", joined)
 
     def test_covered_portfolio_targets_still_skip(self):
         # Guard against over-fixing: portfolio positions fully covered by
@@ -886,7 +1027,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                 task()
 
                 self.assertEqual(fake_analysis.call_count, 0)
-                self.assertIn("启动立即执行已跳过", self._joined_logs())
+                self.assertIn("Startup immediate run skipped", self._joined_logs())
 
     def test_pure_portfolio_empty_watchlist_new_position_reopens_gate(self):
         # Scenario 2: pure-portfolio deployment (empty persisted watchlist).
@@ -913,9 +1054,9 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                     "empty watchlist + live positions must not be a vacuous skip",
                 )
                 joined = self._joined_logs()
-                self.assertIn("启动立即执行去重检查通过", joined)
+                self.assertIn("Startup immediate-run dedup check passed", joined)
                 self.assertIn("000001", joined)
-                self.assertNotIn("启动立即执行已跳过", joined)
+                self.assertNotIn("Startup immediate run skipped", joined)
 
     def test_covered_pure_portfolio_targets_still_skip(self):
         # Guard: pure-portfolio deployment whose live positions are fully
@@ -934,7 +1075,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                 task()
 
                 self.assertEqual(fake_analysis.call_count, 0)
-                self.assertIn("启动立即执行已跳过", self._joined_logs())
+                self.assertIn("Startup immediate run skipped", self._joined_logs())
 
     def test_pure_portfolio_empty_resolution_never_skips(self):
         # Empty portfolio resolution (no tradable positions) can never prove
@@ -960,7 +1101,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                 )
                 joined = self._joined_logs()
                 self.assertIn("fail-open", joined)
-                self.assertNotIn("启动立即执行已跳过", joined)
+                self.assertNotIn("Startup immediate run skipped", joined)
 
     def test_portfolio_resolution_failure_fails_open(self):
         # A broker resolution failure must never become a skip decision
@@ -986,7 +1127,7 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                 )
                 joined = self._joined_logs()
                 self.assertIn("fail-open", joined)
-                self.assertNotIn("启动立即执行已跳过", joined)
+                self.assertNotIn("Startup immediate run skipped", joined)
 
     def test_process_env_stock_list_with_updated_env_file_reopens_gate(self):
         # Scenario 3: WebUI/.env hot update after the container started with
@@ -1055,9 +1196,9 @@ class ScheduleStartupDedupIntegrationTestCase(unittest.TestCase):
                     "like the run entry does",
                 )
                 joined = self._joined_logs()
-                self.assertIn("启动立即执行去重检查通过", joined)
+                self.assertIn("Startup immediate-run dedup check passed", joined)
                 self.assertIn("000001", joined)
-                self.assertNotIn("启动立即执行已跳过", joined)
+                self.assertNotIn("Startup immediate run skipped", joined)
 
 
 class AllStockTargetsSucceededUnitTestCase(unittest.TestCase):
@@ -1276,6 +1417,114 @@ class RealRunClosureMarkerTestCase(unittest.TestCase):
             "startup dedup marker must NOT be recorded when a stock "
             "target failed",
         )
+
+    def test_holiday_filtered_market_review_is_not_recorded_as_requested(self):
+        # Blocker OR-COR-9af49d45 (writer path): on a CN holiday with the US
+        # open, an AAPL run configured for a CN review never runs the review.
+        # The marker must record the post-filter review decision, so a later
+        # startup with a due US review is not deduped away.
+        config = self._make_config(
+            stock_list=["AAPL"],
+            market_review_enabled=True,
+            market_review_region="cn",
+            trading_day_check_enabled=True,
+        )
+        marker_path = analysis_run_marker_path(config)
+        with patch(
+            "src.core.trading_calendar.get_open_markets_today",
+            return_value={"us"},
+        ), patch("main._run_market_review_with_shared_lock") as fake_review:
+            result = self._run_real_full_analysis(
+                results=[self._analysis_result("AAPL")],
+                config=config,
+            )
+
+        self.assertTrue(result)
+        fake_review.assert_not_called()
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["stock_codes"], ["AAPL"])
+        self.assertIs(payload["market_review"]["requested"], False)
+        self.assertIsNone(payload["market_review"]["completed"])
+        decision = should_skip_startup_immediate_run(
+            config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+
+    def test_shared_lock_busy_market_review_is_not_recorded_as_covered(self):
+        # Blocker OR-COR-9af49d45: when another market holds the shared market
+        # review lock, run_market_review is never invoked. The marker must NOT
+        # record the skipped region as requested/covered, so a later startup
+        # after the lock releases still executes the due US review.
+        config = self._make_config(
+            stock_list=["AAPL"],
+            market_review_enabled=True,
+            market_review_region="us",
+            trading_day_check_enabled=True,
+        )
+        marker_path = analysis_run_marker_path(config)
+        with patch(
+            "src.core.trading_calendar.get_open_markets_today",
+            return_value={"hk", "us"},
+        ), patch(
+            "src.core.market_review_lock.try_acquire_market_review_lock",
+            return_value=None,
+        ), patch("src.core.market_review.run_market_review") as fake_review:
+            result = self._run_real_full_analysis(
+                results=[self._analysis_result("AAPL")],
+                config=config,
+            )
+
+        self.assertTrue(result)
+        fake_review.assert_not_called()
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["stock_codes"], ["AAPL"])
+        self.assertIs(payload["market_review"]["requested"], False)
+        self.assertIsNone(payload["market_review"]["completed"])
+        self.assertIsNone(payload["market_review"].get("region"))
+        decision = should_skip_startup_immediate_run(
+            config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+
+    def test_executed_market_review_records_effective_region(self):
+        # The review that actually ran records its post-filter region, so a
+        # restart with the same due region still dedups.
+        config = self._make_config(
+            stock_list=["AAPL"],
+            market_review_enabled=True,
+            market_review_region="cn,us",
+            trading_day_check_enabled=True,
+        )
+        marker_path = analysis_run_marker_path(config)
+        with patch(
+            "src.core.trading_calendar.get_open_markets_today",
+            return_value={"us"},
+        ):
+            result = self._run_real_full_analysis(
+                results=[self._analysis_result("AAPL")],
+                market_review_report="# US review (mock)",
+                config=config,
+            )
+
+        self.assertTrue(result)
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            payload["market_review"],
+            {"requested": True, "completed": True, "region": "us"},
+        )
+        decision = should_skip_startup_immediate_run(
+            config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertTrue(decision.skip, decision.reason)
 
     def test_all_stocks_failed_with_market_review_must_not_record_full_marker(
         self,
@@ -1618,7 +1867,7 @@ class SerialStartupDedupRegressionTestCase(unittest.TestCase):
                 "the dedup gate — run_full_analysis must not be called",
             )
             self.assertIn(
-                "启动立即执行已跳过",
+                "Startup immediate run skipped",
                 self._joined_logs(),
                 "serial-b: the skip log semantics must be present",
             )
@@ -1643,7 +1892,7 @@ class SerialStartupDedupRegressionTestCase(unittest.TestCase):
                 "reach the run",
             )
             self.assertNotIn(
-                "启动立即执行已跳过",
+                "Startup immediate run skipped",
                 "\n".join(self.log_sink[logs_before_daily:]),
                 "serial-c: the daily scheduled invocation must not be "
                 "gated by the startup dedup (fork at "
