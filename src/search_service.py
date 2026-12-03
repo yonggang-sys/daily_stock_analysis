@@ -2259,10 +2259,12 @@ class DirectNewsSearchProvider(BaseSearchProvider):
     首个返回 >= MIN_VALID(默认 5) 条有效新闻的源胜出；全部失败则回退本地缓存。
     个股新闻：当 topic 为股票名/代码时，从全市场快讯中过滤标题/内容含该名或代码的条目。
 
-    注意（缓存持久化边界）：GitHub Actions 发布步用孤儿分支仅 force-push 5 类固定产物，
-    latest.meta.json 由 printf 模板覆盖、3 个 for 循环 JSON 为每次 run 全新产出且不被下一
-    次分析读取，因此新闻缓存无法跨 run 持久化到 ci-reports（不修改 workflow / ci_emit.py 前提
-    下架构上不可行）。本类缓存仅作「同一次运行内」兜底（进程内内存 + data/news_cache.json 文件）。
+    注意（缓存持久化边界）：跨 run 持久化由 CI workflow 负责——
+    .github/workflows/local-ci-reports.yml 先用 curl 从 ci-reports 孤儿分支恢复
+    data/news_cache.json 并打印时效日志（条目数/最新 saved_at/TTL 判定），随后在
+    actions/cache restore 之后调用 tools/refresh_news_cache.py --refresh 四路直连抓取
+    刷新缓存，最后由发布步推回 ci-reports，形成滚动更新。本类缓存负责「同一次运行内」
+    兜底（进程内内存 + data/news_cache.json 文件），跨 run 的恢复/刷新/发布由 workflow 承担。
     """
 
     # 竞速参数

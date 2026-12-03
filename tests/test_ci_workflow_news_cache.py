@@ -117,5 +117,16 @@ for payload in ("{bad json", "[]", "null"):
     out, stat = capture(probe)
     check(stat["entries"] == 0, "坏输入安全降级: " + payload[:8])
 
+print("[5] 消费端注释与 workflow 实现一致（防止文档漂移）")
+doc = rd(os.path.join(ROOT, "src", "search_service.py"))
+a = doc.find("注意（缓存持久化边界）")
+b = doc.find(chr(34) * 3, a) if a >= 0 else -1
+block = doc[a:b] if a >= 0 and b > a else ""
+check(bool(block), "DirectNewsSearchProvider 含缓存持久化边界注释")
+check("无法跨 run 持久化" not in block and "架构上不可行" not in block,
+      "注释不再声称跨 run 持久化不可行", block[:200])
+check("CI workflow" in block and "refresh_news_cache.py" in block and "ci-reports" in block,
+      "注释明确 workflow 负责恢复/刷新/发布", block[:200])
+
 print("\nTOTAL pass=%d fail=%d" % (_pass, _fail))
 sys.exit(1 if _fail else 0)
