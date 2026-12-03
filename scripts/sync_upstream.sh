@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# 与上游同步，确定性地解决 runner 版本冲突。
+# 与上游同步：确定性解决 runner 冲突，其余冲突尽量三方合并，真冲突保留诊断。
 #
 # 为什么需要这个脚本
 # ------------------
-# 本仓把 20 个 ubuntu job 全量钉在 ubuntu-26.04，上游倾向 ubuntu-latest / ubuntu-24.04。
-# 双方改的是同一行 `runs-on:`，Git 必然冲突；而 GitHub 网页的「Sync fork」遇到
-# **任何**冲突就整体拒绝，表现成「无法自动合并」（哪怕只冲突一行）。
+# 本仓把工作流里的 ubuntu job 钉在 ubuntu-26.04，上游倾向 ubuntu-latest / ubuntu-24.04。
+# 双方改同一行 `runs-on:` 必然冲突；GitHub 网页的「Sync fork」遇到任何冲突就整体拒绝。
 #
-# 解法：不用网页按钮，改用本脚本。对「本仓只改过 runner 的文件」，直接取上游
-# 完整版本（上游改动一字不丢），再用 check_ci_runners.py 把 runner 统一回 26.04。
+# 冲突处理策略（2026-12-03 加固）
+# --------------------------------
+# 1. modify/delete（上游删文件）：本仓只改过 runner → 跟随删除；有实质改动 → abort 并报告。
+# 2. modify/modify：先把本仓 runner 行归一化为 merge-base 值，再做三方合并。
+#    - 合并成功 → 采用结果，最后统一回注 26.04（吸收上游其余改动，不丢本仓补丁）。
+#    - 仍有冲突 → 保留冲突标记，写入诊断报告并 abort，不推送。
+# 3. 零冲突 → 直接提交。
 #
 # 为什么不用 `git merge -X ours`
 # ------------------------------
 # 实测（/tmp/mt3）：`-X ours` 会把冲突 hunk 邻近的上游行改动一起判给本仓。
 # 例：上游同时改了 `runs-on` 和紧邻的 `OTHER: v1 -> v2`，-X ours 后 OTHER 退回 v1，
-# 上游修复被静默丢弃。本脚本的 --theirs + 回注没有这个问题（已实测 OTHER 保留 v2）。
+# 上游修复被静默丢弃。本脚本的归一化 + 三方合并没有这个问题。
 #
 # 用法
 # ----
@@ -27,6 +31,8 @@
 #   ORIGIN_REMOTE    默认 origin
 #   PUSH=1           合并后推送
 #   PYTHON           指定解释器（默认 python3）
+#   SYNC_CONFLICT_REPORT  冲突诊断输出路径（默认 /tmp/sync_conflicts.txt）
+#   GITHUB_OUTPUT    Actions 下写 merged/strategy/behind_before 供通知步骤使用
 
 set -euo pipefail
 
@@ -38,6 +44,7 @@ UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
 ORIGIN_REMOTE="${ORIGIN_REMOTE:-origin}"
 PUSH="${PUSH:-0}"
 PYTHON="${PYTHON:-python3}"
+CONFLICT_REPORT="${SYNC_CONFLICT_REPORT:-/tmp/sync_conflicts.txt}"
 
 UP_REF="${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}"
 
@@ -45,7 +52,16 @@ say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 warn() { printf '\033[33m!  %s\033[0m\n' "$*"; }
 die() { printf '\n\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
-# 该路径在本仓相对 merge-base 的改动，是否只有 runs-on 行。
+emit_output() {
+    [ -z "${GITHUB_OUTPUT:-}" ] && return 0
+    {
+        echo "merged=${MERGED:-0}"
+        echo "strategy=${STRATEGY:-none}"
+        echo "behind_before=${BEHIND:-0}"
+    } >> "$GITHUB_OUTPUT"
+}
+
+# 该路径在本仓相对 merge-base 的改动，是否只有 runner 行。
 is_runner_only() {
     local file="$1"
     local mb nonrunner
@@ -55,8 +71,91 @@ is_runner_only() {
     [ "$nonrunner" = "0" ]
 }
 
+# 用 SHA 而非 "remote/branch:path" 形式：Git for Windows 会把后者里的
+# 冒号/斜杠做 MSYS 路径转换（upstream/main:x/y -> upstream\main;x\y），
+# 导致误判为「上游已删除」。CI 的 Linux 无此问题，但 SHA 形式两边都稳。
+upstream_sha() {
+    git rev-parse "$UP_REF" 2>/dev/null
+}
+
+upstream_has_file() {
+    local sha
+    sha="$(upstream_sha)" || return 1
+    [ -n "$sha" ] && git cat-file -e "${sha}:$1" 2>/dev/null
+}
+
+# 三方合并单个冲突文件。
+# 返回 0：已解决（含跟随删除）；1：仍有冲突/需人工判断（已写诊断报告）。
+try_three_way_merge() {
+    local f="$1"
+    local mb tmp base_runner rc conflict_n
+
+    mb="$(git merge-base HEAD "$UP_REF")"
+
+    # --- modify/delete：上游删除 ---
+    if ! upstream_has_file "$f"; then
+        if is_runner_only "$f"; then
+            git rm -f --quiet -- "$f"
+            echo "  ✓ $f 上游已删除，且本仓只改过 runner → 跟随删除"
+            return 0
+        fi
+        warn "$f 上游已删除，但本仓有实质改动（非 runner）→ 不自动删除"
+        {
+            echo "### $f"
+            echo "- 类型：上游删除 / 本仓有实质改动"
+            echo "- 本仓相对 merge-base 的改动："
+            echo '```diff'
+            git diff "$mb"..HEAD -- "$f" | head -40
+            echo '```'
+            echo "- 处理建议：确认改动是否仍需保留。若只是发布流程迁移，执行 \`git rm $f\` 后重新合并。"
+        } >> "$CONFLICT_REPORT"
+        return 1
+    fi
+
+    tmp="$(mktemp -d)"
+    up_sha="$(upstream_sha)"
+    git show "${mb}:${f}" > "$tmp/base" 2>/dev/null || : > "$tmp/base"
+    git show "HEAD:${f}" > "$tmp/ours"
+    git show "${up_sha}:${f}" > "$tmp/theirs"
+
+    # 把本仓 runner 行归一化为 base 值：让 runner 行不参与冲突，
+    # 合并成功后统一由 check_ci_runners.py 回注 26.04。
+    base_runner="$(grep -m1 'runs-on:' "$tmp/base" 2>/dev/null | sed 's/.*runs-on:[[:space:]]*//' | tr -d '\r')"
+    if [ -n "$base_runner" ]; then
+        sed -E "s#(runs-on:[[:space:]]*)ubuntu-26\.04#\\1${base_runner}#g" "$tmp/ours" > "$tmp/ours.norm"
+        mv "$tmp/ours.norm" "$tmp/ours"
+    fi
+
+    set +e
+    git merge-file -L ours -L base -L theirs -p "$tmp/ours" "$tmp/base" "$tmp/theirs" > "$tmp/merged" 2>/dev/null
+    rc=$?
+    set -e
+
+    if [ "$rc" -eq 0 ]; then
+        cp "$tmp/merged" "$f"
+        git add -- "$f"
+        echo "  ✓ $f 三方合并成功（runner 归一化，稍后统一回注 26.04）"
+        rm -rf "$tmp"
+        return 0
+    fi
+
+    cp "$tmp/merged" "$f"
+    conflict_n="$(grep -cE '^<<<<<<< ' "$tmp/merged" 2>/dev/null || echo '?')"
+    echo "  ✗ $f 三方合并仍有 $conflict_n 处冲突，保留标记供诊断"
+    {
+        echo "### $f（$conflict_n 处冲突）"
+        echo '```diff'
+        grep -nE '^(<<<<<<< |=======$|>>>>>>> )' "$f" | head -30
+        echo '```'
+        echo "- 处理建议：手工 \`git merge $UP_REF\`，按标记逐块取舍；本仓补丁清单见第 4 步断言。"
+    } >> "$CONFLICT_REPORT"
+    rm -rf "$tmp"
+    return 1
+}
+
 # ---------- 0. 前置检查 ----------
 say "0/6 前置检查"
+: > "$CONFLICT_REPORT"
 [ -d .git ] || die "当前目录不是 git 仓库：$REPO_ROOT"
 [ -e .git/MERGE_HEAD ] && die "存在未完成的合并（.git/MERGE_HEAD）。先 git merge --abort 或完成它。"
 if [ -n "$(git status --porcelain)" ]; then
@@ -66,6 +165,7 @@ fi
 git remote get-url "$UPSTREAM_REMOTE" >/dev/null 2>&1 || die "远程 $UPSTREAM_REMOTE 不存在。先执行：
   git remote add $UPSTREAM_REMOTE https://github.com/ZhuLinsen/daily_stock_analysis.git"
 echo "  upstream = $(git remote get-url "$UPSTREAM_REMOTE" | sed 's#//[^@]*@#//***@#')"
+echo "  冲突报告 = $CONFLICT_REPORT"
 
 # ---------- 1. 拉取上游 ----------
 say "1/6 拉取 $UP_REF"
@@ -73,6 +173,7 @@ git fetch "$UPSTREAM_REMOTE" "$UPSTREAM_BRANCH"
 BEHIND=$(git rev-list --count "HEAD..${UP_REF}")
 if [ "$BEHIND" -eq 0 ]; then
     echo "  已与上游一致，无需合并。"
+    emit_output
     exit 0
 fi
 echo "  上游领先 $BEHIND 个提交"
@@ -89,40 +190,33 @@ if [ "$MERGE_RC" -eq 0 ] && [ -z "$CONFLICTS" ]; then
     echo "  零冲突，直接提交。"
     git commit --no-edit --quiet
     STRATEGY="clean"
+    MERGED=1
 else
-    echo "  冲突文件："
+    echo "  冲突文件（$(printf '%s\n' $CONFLICTS | grep -c .) 个）："
     printf '    %s\n' $CONFLICTS
     ALL_OK=1
     while IFS= read -r f; do
         [ -z "$f" ] && continue
-        case "$f" in
-            .github/workflows/*.yml|.github/workflows/*.yaml)
-                if is_runner_only "$f"; then
-                    git checkout --theirs -- "$f"
-                    git add -- "$f"
-                    echo "  ✓ $f 本仓只改过 runner → 取上游完整版本，稍后回注 26.04"
-                else
-                    warn "$f 含本仓自定义改动（非 runner），不能简单取上游"
-                    ALL_OK=0
-                fi
-                ;;
-            *)
-                warn "$f 不在 .github/workflows/，可能涉及业务逻辑"
-                ALL_OK=0
-                ;;
-        esac
+        if try_three_way_merge "$f"; then
+            :
+        else
+            ALL_OK=0
+        fi
     done <<< "$CONFLICTS"
 
     if [ "$ALL_OK" -ne 1 ]; then
-        git merge --abort
-        die "已 abort，仓库未改动。请手工 git merge $UP_REF 处理上面标记的文件。"
+        git merge --abort 2>/dev/null || git reset --hard HEAD >/dev/null 2>&1 || true
+        echo "::error::冲突未能自动解决，仓库已回滚，未推送。"
+        cat "$CONFLICT_REPORT" >&2
+        die "冲突详情见 $CONFLICT_REPORT"
     fi
 
     say "2b/6 回注统一 runner"
     "$PYTHON" scripts/check_ci_runners.py --fix
     git add .github/workflows
     git commit --no-edit --quiet
-    STRATEGY="theirs + 回注"
+    STRATEGY="three-way + runner 回注"
+    MERGED=1
 fi
 echo "  合并方式：$STRATEGY"
 
@@ -149,6 +243,7 @@ assert_grep() {
         printf '  ✓ %s\n' "$label"
     else
         printf '  ✗ %s（%s 中未找到 %s）\n' "$label" "$file" "$pattern"
+        echo "- 补丁丢失：$label（$file 中未找到 \`$pattern\`）" >> "$CONFLICT_REPORT"
         FAIL=1
     fi
 }
@@ -170,7 +265,7 @@ else
 fi
 
 if [ "$FAIL" -ne 0 ]; then
-    die "自定义补丁校验未通过，请人工复核后再推送。合并结果已保留在工作区。"
+    die "自定义补丁校验未通过（详情见 $CONFLICT_REPORT），请人工复核。合并结果已保留在工作区。"
 fi
 
 # ---------- 5. 语法与结构校验 ----------
@@ -202,6 +297,7 @@ echo "  ✓ py_compile 通过"
 # ---------- 6. 推送 ----------
 say "6/6 结果"
 git log --oneline -3
+emit_output
 if [ "$PUSH" = "1" ]; then
     echo "  推送 $ORIGIN_REMOTE ..."
     git push "$ORIGIN_REMOTE" HEAD

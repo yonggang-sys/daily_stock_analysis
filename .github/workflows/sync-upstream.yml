@@ -2,14 +2,19 @@ name: Sync upstream
 
 # 目的：让 fork 与上游 ZhuLinsen/daily_stock_analysis 的同步无人值守。
 #
-# 上游与本仓最常见、也是唯一高频的冲突点是 .github/workflows 里的 runs-on 行
-# （本仓钉 ubuntu-26.04，上游倾向 ubuntu-latest / ubuntu-24.04）。这类冲突
-# 由 scripts/sync_upstream.sh 确定性地解决：只冲突在 runner 行时取上游完整版本、
-# 再回注 26.04；一旦发现本仓自研补丁有被动过的风险，脚本会 abort 且不推送。
+# 上游与本仓的冲突分三类，由 scripts/sync_upstream.sh 确定性处理：
+#   1. runner 行冲突 → 归一化后三方合并，再统一回注 26.04；
+#   2. 上游删除文件、本仓只改过 runner → 跟随删除；
+#   3. 真语义冲突 / 本仓补丁丢失 → 脚本 abort、不推送，并写 /tmp/sync_conflicts.txt。
 #
-# 因此本 workflow 只做三件事：定时跑脚本、成功推 main、失败开 issue 叫人。
+# 告警：本仓禁用 Issues，旧的「失败开 issue」永远失败且无人知晓。
+# 2026-12-03 起改为飞书 webhook（secrets.FEISHU_WEBHOOK_URL）：
+#   - 失败必发告警，带冲突诊断 + 运行链接；
+#   - 成功且实际合并了提交才发简报；behind=0 的空跑保持静默。
+# 同时保留 GitHub Step Summary，便于在网页回放。
+#
 # 注意：用 GITHUB_TOKEN 推送不会触发其他 workflow（GitHub 的既定行为）。
-# 本仓 ci.yml 只监听 pull_request，local-ci-reports.yml 只监听 ci-trigger / repository_dispatch 路径
+# 本仓 ci.yml 只监听 pull_request，local-ci-reports.yml 只监听 ci-trigger / repository_dispatch
 # （00-daily-analysis.yml 已还原为上游兼容壳并注释 schedule，仅保留手动触发；
 #   定时产出完全由 local-ci-reports.yml 经外部定时器触发），
 # 所以推送 main 本来也不会误触发分析流水线，无需额外 PAT。
@@ -31,7 +36,6 @@ concurrency:
 
 permissions:
   contents: write
-  issues: write
 
 jobs:
   sync:
@@ -80,6 +84,9 @@ jobs:
             echo ""
             echo "- 触发方式：\`${{ github.event_name }}\`"
             echo "- PUSH：\`${{ inputs.dry_run && '0（dry run）' || '1' }}\`"
+            echo "- 合并提交数（同步前 behind）：\`${{ steps.sync.outputs.behind_before || '?' }}\`"
+            echo "- 合并策略：\`${{ steps.sync.outputs.strategy || 'none' }}\`"
+            echo "- 实际合并：\`${{ steps.sync.outputs.merged || '0' }}\`"
             echo "- 与上游的差距："
             echo '  ```'
             echo "  behind=$(git rev-list --count HEAD..upstream/main 2>/dev/null || echo '?')"
@@ -90,50 +97,93 @@ jobs:
             echo '```text'
             tail -n 80 /tmp/sync.log 2>/dev/null || echo "(无日志)"
             echo '```'
+            if [ -s /tmp/sync_conflicts.txt ]; then
+              echo ""
+              echo "#### 冲突诊断"
+              echo '```text'
+              head -c 6000 /tmp/sync_conflicts.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 失败时开 issue 提醒人工处理
+      - name: 飞书告警（失败）
         if: failure()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEHIND: ${{ steps.sync.outputs.behind_before }}
+          SYNC_OUTCOME: ${{ steps.sync.outcome }}
         run: |
-          TITLE="[auto-sync] 上游同步失败，需要人工处理"
-          {
-            echo "定时同步在 $(date -u '+%Y-%m-%d %H:%M UTC') 失败。仓库未被改动（脚本在推送前 abort）。"
-            echo ""
-            echo "运行日志：$RUN_URL"
-            echo ""
-            echo "常见原因与处理方式："
-            echo ""
-            echo "| 现象 | 含义 | 处理 |"
-            echo "|---|---|---|"
-            echo "| \`含本仓自定义改动（非 runner）\` | 上游动到了本仓打过补丁的 workflow | \`git merge upstream/main\` 手工合，注意保留 AI_TARGETS_USED 等补丁 |"
-            echo "| \`不在 .github/workflows/\` | 上游动到了业务代码且与本地冲突 | 同上，按文件逐个看 |"
-            echo "| \`自定义补丁校验未通过\` | 合并后补丁丢了（analyzer 熔断 / notification 摘要 / ai_targets） | 先把合并结果回滚，再手工挑拣 |"
-            echo "| \`py_compile 通过\` 之外的其他报错 | 脚本环境问题 | 看日志，多为依赖缺失 |"
-            echo ""
-            echo '```text'
-            tail -n 60 /tmp/sync.log 2>/dev/null || echo "(无日志)"
-            echo '```'
-          } > /tmp/issue_body.md
-
-          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --search "$TITLE in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body-file /tmp/issue_body.md
-            echo "已追加评论到已有 issue #$EXISTING"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file /tmp/issue_body.md
+          if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
+            echo "::warning::FEISHU_WEBHOOK_URL 未配置，跳过飞书告警（请检查仓库 Secrets）"
+            exit 0
           fi
 
-      - name: 成功时关闭遗留的提醒 issue
-        if: success()
+          {
+            echo "**触发**：${EVENT_NAME}　**同步前 behind**：${BEHIND:-?}　**同步步骤**：${SYNC_OUTCOME:-?}"
+            echo ""
+            echo "**冲突诊断**："
+            if [ -s /tmp/sync_conflicts.txt ]; then
+              head -c 3500 /tmp/sync_conflicts.txt
+            else
+              echo "（无冲突诊断文件，多为环境/依赖/校验失败，见日志尾部）"
+            fi
+            echo ""
+            echo "**日志尾部**："
+            echo '```text'
+            tail -n 25 /tmp/sync.log 2>/dev/null | head -c 2500 || echo "(无日志)"
+            echo '```'
+          } > /tmp/feishu_detail.txt
+
+          jq -n \
+            --arg title "⚠️ 上游同步失败 · daily_stock_analysis" \
+            --arg detail "$(cat /tmp/feishu_detail.txt)" \
+            --arg url "$RUN_URL" \
+            '{
+              msg_type: "interactive",
+              card: {
+                config: { wide_screen_mode: true },
+                header: { title: { tag: "plain_text", content: $title }, template: "red" },
+                elements: [
+                  { tag: "div", text: { tag: "lark_md", content: $detail } },
+                  { tag: "action", actions: [
+                    { tag: "button", text: { tag: "plain_text", content: "查看运行日志" }, url: $url, type: "primary" }
+                  ]}
+                ]
+              }
+            }' > /tmp/feishu_payload.json
+
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d @/tmp/feishu_payload.json "$FEISHU_WEBHOOK_URL" \
+            && echo "飞书告警已发送" \
+            || echo "::warning::飞书告警发送失败，请检查 webhook 配置"
+
+      - name: 飞书简报（成功且有合并）
+        if: success() && steps.sync.outputs.merged == '1'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          BEHIND: ${{ steps.sync.outputs.behind_before }}
+          STRATEGY: ${{ steps.sync.outputs.strategy }}
         run: |
-          TITLE="[auto-sync] 上游同步失败，需要人工处理"
-          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --search "$TITLE in:title" --json number --jq '.[].number'); do
-            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "本次同步已成功，自动关闭。"
-          done
+          if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
+            echo "::warning::FEISHU_WEBHOOK_URL 未配置，跳过飞书简报"
+            exit 0
+          fi
+
+          jq -n \
+            --arg title "✅ 上游同步完成 · daily_stock_analysis" \
+            --arg detail "**合并上游提交**：${BEHIND:-?} 个\n**合并策略**：\`${STRATEGY:-unknown}\`\n**新 HEAD**：\`$(git rev-parse --short HEAD)\`\n\nfork 已回到 behind=0，本仓补丁断言全部通过。" \
+            '{
+              msg_type: "interactive",
+              card: {
+                config: { wide_screen_mode: true },
+                header: { title: { tag: "plain_text", content: $title }, template: "green" },
+                elements: [ { tag: "div", text: { tag: "lark_md", content: $detail } } ]
+              }
+            }' > /tmp/feishu_payload.json
+
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d @/tmp/feishu_payload.json "$FEISHU_WEBHOOK_URL" \
+            && echo "飞书简报已发送" \
+            || echo "::warning::飞书简报发送失败，请检查 webhook 配置"
