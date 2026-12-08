@@ -248,10 +248,27 @@ assert_grep() {
     fi
 }
 
-assert_grep .github/workflows/00-daily-analysis.yml "AI_TARGETS_USED" "自选股来源走 config/ai_targets.json"
+# 锚点随 workflow 分拆迁移：AI_TARGETS_USED 现位于 local-ci-reports.yml（原 00-daily-analysis.yml 已不含）
+assert_grep .github/workflows/local-ci-reports.yml "AI_TARGETS_USED" "自选股来源走 config/ai_targets.json（local-ci-reports.yml）"
 assert_grep src/analyzer.py "mark_llm_model_unhealthy" "LLM 模型熔断"
 assert_grep src/analyzer.py "llm_model_cooldown_remaining" "熔断冷却查询"
 assert_grep src/notification.py "_brief_failure_reason" "摘要行失败原因"
+
+# ---------- 4b. 刚性约束：外部定时器 3 次触发通道必须完好 ----------
+# 本仓报告不依赖 GitHub 自带 schedule（不可靠），统一由外部定时器走
+# repository_dispatch / push ci-trigger 触发 local-ci-reports.yml。
+# 合并上游时若这些通道被破坏，报告将停发 —— 必须 abort。
+say "4b/6 断言外部定时器触发通道（刚性约束）"
+assert_grep .github/workflows/local-ci-reports.yml "repository_dispatch:" "local-ci-reports 保留 repository_dispatch 触发"
+assert_grep .github/workflows/local-ci-reports.yml "branches: [ci-trigger]" "local-ci-reports 保留 ci-trigger push 触发通道"
+# 00-daily-analysis.yml 必须保持 schedule 停用（否则与外部定时器重复触发）
+if grep -qE '^[[:space:]]*schedule:' .github/workflows/00-daily-analysis.yml 2>/dev/null; then
+    printf '  ✗ 00-daily-analysis.yml 的 schedule 被复活（与外部定时器重复触发）\n'
+    echo "- 刚性约束破坏：00-daily-analysis.yml schedule 复活" >> "$CONFLICT_REPORT"
+    FAIL=1
+else
+    printf '  ✓ 00-daily-analysis.yml schedule 保持停用\n'
+fi
 
 if [ -f config/ai_targets.json ]; then
     N=$("$PYTHON" -c "import json;print(len(json.load(open('config/ai_targets.json',encoding='utf-8')).get('targets') or []))" 2>/dev/null || echo 0)
