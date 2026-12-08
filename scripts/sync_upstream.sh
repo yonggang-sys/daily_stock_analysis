@@ -239,7 +239,7 @@ say "4/6 断言自定义补丁"
 FAIL=0
 assert_grep() {
     local file="$1" pattern="$2" label="$3"
-    if grep -q -- "$pattern" "$file" 2>/dev/null; then
+    if grep -qF -- "$pattern" "$file" 2>/dev/null; then
         printf '  ✓ %s\n' "$label"
     else
         printf '  ✗ %s（%s 中未找到 %s）\n' "$label" "$file" "$pattern"
@@ -262,7 +262,9 @@ say "4b/6 断言外部定时器触发通道（刚性约束）"
 assert_grep .github/workflows/local-ci-reports.yml "repository_dispatch:" "local-ci-reports 保留 repository_dispatch 触发"
 assert_grep .github/workflows/local-ci-reports.yml "branches: [ci-trigger]" "local-ci-reports 保留 ci-trigger push 触发通道"
 # 00-daily-analysis.yml 必须保持 schedule 停用（否则与外部定时器重复触发）
-if grep -qE '^[[:space:]]*schedule:' .github/workflows/00-daily-analysis.yml 2>/dev/null; then
+# 排除注释行后，检测是否存在活跃的 schedule: 键
+if awk '/^[[:space:]]*#/ {next} /^[[:space:]]*schedule:/ {found=1} END {exit !found}' \
+    .github/workflows/00-daily-analysis.yml; then
     printf '  ✗ 00-daily-analysis.yml 的 schedule 被复活（与外部定时器重复触发）\n'
     echo "- 刚性约束破坏：00-daily-analysis.yml schedule 复活" >> "$CONFLICT_REPORT"
     FAIL=1
