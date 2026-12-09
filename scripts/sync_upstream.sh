@@ -14,6 +14,16 @@
 #    - 仍有冲突 → 保留冲突标记，写入诊断报告并 abort，不推送。
 # 3. 零冲突 → 直接提交。
 #
+# workflow 文件剥离（2026-12-09 新增）
+# ------------------------------------
+# GitHub 平台禁止 GITHUB_TOKEN（GitHub App installation token）创建/更新
+# .github/workflows/* 文件。Sync #34（schedule 首次真 push）即因此被拒：
+#   refusing to allow a GitHub App to create or update workflow ... without workflows permission
+# 而 workflow 的 `permissions:` 段写 `workflows: write` 会被 422 拒绝（平台有意防自我修改），
+# 仓库又无 PAT secret。故合并后一律保留本仓自有 workflow 版本，不把上游 workflow 改动
+# 纳入推送提交。本仓 workflow 已独立分拆（00-daily-analysis 停用 schedule、
+# local-ci-reports 承担 repository_dispatch / ci-trigger），第 4b 步断言保证这些补丁不被破坏。
+#
 # 为什么不用 `git merge -X ours`
 # ------------------------------
 # 实测（/tmp/mt3）：`-X ours` 会把冲突 hunk 邻近的上游行改动一起判给本仓。
@@ -82,6 +92,26 @@ upstream_has_file() {
     local sha
     sha="$(upstream_sha)" || return 1
     [ -n "$sha" ] && git cat-file -e "${sha}:$1" 2>/dev/null
+}
+
+# 合并后保留本仓自有 workflow 版本，剥离上游对 .github/workflows/* 的改动。
+# 原因：GITHUB_TOKEN 无权推送 workflow 文件改动（GitHub 平台限制，见文件头注释）。
+# 实现：用 HEAD（本仓）版本覆盖 index + 工作区中全部 workflow 文件；上游新增的
+# workflow 文件从索引与工作区一并移除，避免把它们带进推送提交。
+keep_fork_workflows() {
+    local added removed n=0
+    # 上游新增的 workflow 文件：从 index 和工作区删除（本仓没有对应文件）
+    added="$(git diff --cached --name-only --diff-filter=A -- .github/workflows 2>/dev/null || true)"
+    if [ -n "$added" ]; then
+        while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            git rm -f --quiet -- "$f" 2>/dev/null || rm -f -- "$f" 2>/dev/null || true
+            n=$((n + 1))
+        done <<< "$added"
+    fi
+    # 已存在的 workflow 文件：恢复为本仓 HEAD 版本（含解决合并冲突）
+    git checkout HEAD -- .github/workflows 2>/dev/null || true
+    echo "  已保留本仓 workflow 版本（剥离上游 workflow 改动，新增 $n 个已移除）"
 }
 
 # 三方合并单个冲突文件。
@@ -185,6 +215,11 @@ git merge --no-commit --no-ff "$UP_REF" >/tmp/sync_merge.log 2>&1
 MERGE_RC=$?
 set -e
 
+# workflow 文件在推送前剥离：必须在冲突统计之前，使 workflow 相关冲突不进入合并提交。
+# 注意：merge 可能因 workflow 冲突返回非 0，但剥离后这些冲突已消失，按剩余冲突判断是否可提交。
+say "2a/6 剥离上游 workflow 改动"
+keep_fork_workflows
+
 CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
 if [ "$MERGE_RC" -eq 0 ] && [ -z "$CONFLICTS" ]; then
     echo "  零冲突，直接提交。"
@@ -220,19 +255,12 @@ else
 fi
 echo "  合并方式：$STRATEGY"
 
-# ---------- 3. runner 版本兜底（含上游新增的 job） ----------
-say "3/6 统一 runner 版本"
-"$PYTHON" scripts/check_ci_runners.py --fix
-if [ -n "$(git status --porcelain)" ]; then
-    git add .github/workflows
-    git commit --quiet -m "ci: 同步上游后统一 runner 至 ubuntu-26.04
-
-由 scripts/sync_upstream.sh 自动追加：上游新增/修改的 job 若使用
-ubuntu-latest 或 ubuntu-24.04，在此统一纠正，避免与 26.04 锁定策略漂移。"
-    echo "  已追加一条 runner 对齐提交。"
-else
-    echo "  无需改写。"
-fi
+# ---------- 3. runner 版本兜底 ----------
+# 2026-12-09 起跳过：workflow 已在第 2a 步整体剥离，本仓 workflow 由自身独立维护，
+# 不参与上游合并。若在此再跑 check_ci_runners.py --fix 会产生一条纯 workflow 提交，
+# 推送时仍会被 GITHUB_TOKEN 的 workflow 权限拒绝（Sync #34 根因）。runner 对齐改由
+# 本仓日常维护流程负责，不在此处自动提交。
+say "3/6 统一 runner 版本（已跳过：workflow 由本仓独立维护，避免产生 workflow 提交）"
 
 # ---------- 4. 断言本仓自定义补丁仍在 ----------
 say "4/6 断言自定义补丁"
