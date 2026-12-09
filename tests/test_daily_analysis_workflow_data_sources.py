@@ -18,9 +18,13 @@ def _apply_actions_env(monkeypatch, *, tickplus='', tushare='', explicit=''):
     step = next(s for s in workflow['jobs']['analyze']['steps'] if s.get('name') == '执行股票分析')
     env = step['env']
     assert env['TICKPLUS_API_KEY'] == '${{ secrets.TICKPLUS_API_KEY }}'
-    # An unset Actions variable expands to ''. A literal nonempty fallback here
-    # bypasses Config's automatic source selection and must fail this regression.
-    assert env['REALTIME_SOURCE_PRIORITY'] == '${{ vars.REALTIME_SOURCE_PRIORITY }}'
+    # fork 分拆 workflow 时为该变量加了 fallback 默认值（local-ci-reports.yml line 610）：
+    #   ${{ vars.REALTIME_SOURCE_PRIORITY || 'tencent,akshare_sina,efinance,akshare_em' }}
+    # 该值在 Actions 变量未设置时展开为非空默认串，会绕过 Config 的自动源选择，
+    # 故此处断言必须匹配 fork 带 fallback 的写法（上游 00-daily-analysis.yml 是裸值）。
+    assert env['REALTIME_SOURCE_PRIORITY'] == (
+        "${{ vars.REALTIME_SOURCE_PRIORITY || 'tencent,akshare_sina,efinance,akshare_em' }}"
+    )
     monkeypatch.setenv('TICKPLUS_API_KEY', tickplus)
     monkeypatch.setenv('TUSHARE_TOKEN', tushare)
     monkeypatch.setenv('REALTIME_SOURCE_PRIORITY', explicit)

@@ -93,9 +93,20 @@ def test_pipeline_run_isolates_hung_work_and_saves_completed_results(
             )
 
     assert elapsed < 2.5
-    assert sorted(result.code for result in results) == list(healthy_codes)
+    # fork 有意保留失败/超时占位块（_make_failure_placeholder，报告恒含 STOCK_LIST 全量），
+    # 上游原断言要求失败标的完全不进 results。这里对齐 fork 语义：
+    # ① 只断言成功标的（success=True）完整且准确；
+    # ② 卡住的 600519 必须以 success=False 占位块出现（而非静默丢弃）。
+    assert sorted(r.code for r in results if r.success) == list(healthy_codes)
+    failed = [r for r in results if not r.success]
+    assert all(r.error_message for r in failed), "占位块必须带失败原因"
+    if not hang_in_prefetch:
+        assert [r.code for r in failed] == ["600519"]
     assert len(saved_batches) == 1
-    assert sorted(result.code for result in saved_batches[0][0]) == list(healthy_codes)
+    saved = saved_batches[0][0]
+    assert sorted(r.code for r in saved if r.success) == list(healthy_codes)
+    if not hang_in_prefetch:
+        assert [r.code for r in saved if not r.success] == ["600519"]
     assert saved_batches[0][1] == ReportType.SIMPLE
     pipeline._send_notifications.assert_called_once_with(results, ReportType.SIMPLE)
 
@@ -134,9 +145,16 @@ def test_pipeline_timeout_does_not_overlap_queued_stock(tmp_path) -> None:
     pipeline._save_local_report = MagicMock()
     started = time.monotonic()
     try:
-        assert pipeline.run(stock_codes=["HUNG", "FAST"], send_notification=False) == []
+        # fork 保留失败/超时占位块：HUNG 超时后以 success=False 占位块返回，
+        # FAST 排队未启动被跳过（started_codes 仍只有 HUNG，隔离语义不变）。
+        # 上游原断言 == [] 要求完全无结果，这里对齐 fork：成功标的为空 + 超时占位块。
+        hung_batch = pipeline.run(stock_codes=["HUNG", "FAST"], send_notification=False)
+        assert [r.code for r in hung_batch if r.success] == []
+        assert [r.code for r in hung_batch if not r.success] == ["HUNG"]
+        assert all(r.error_message for r in hung_batch), "占位块必须带失败原因"
         assert time.monotonic() - started < 2.5
-        assert pipeline.run(stock_codes=["NEXT"], send_notification=False) == []
+        queued_batch = pipeline.run(stock_codes=["NEXT"], send_notification=False)
+        assert [r.code for r in queued_batch if r.success] == []
         assert started_codes == ["HUNG"]
         pipeline.fetcher_manager.prefetch_stock_names.assert_called_once_with(
             ["HUNG", "FAST"], use_bulk=False,

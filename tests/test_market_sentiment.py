@@ -80,6 +80,8 @@ def test_breadth_uses_manager_fallback_but_pool_failures_remain_missing(monkeypa
         SimpleNamespace(name="primary", priority=1, get_market_stats=fail_stats),
         SimpleNamespace(name="fallback", priority=2, get_market_stats=fallback_stats),
     ])
+    # fork 独有 SinaBreadthFetcher 前置会返回真实全市场数据覆盖 mock（见 base.py line 725 注释）
+    manager._sina_breadth_preflight_enabled = False
     monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
     monkeypatch.setattr(sentiment, "DataFetcherManager", lambda: manager)
     monkeypatch.setattr(sentiment, "get_market_now", lambda _: datetime(2026, 11, 13, 18))
@@ -150,6 +152,8 @@ def test_close_snapshot_bypasses_real_efinance_intraday_cache(api, monkeypatch, 
     monkeypatch.setattr(fetcher, "_set_random_user_agent", lambda: None)
     monkeypatch.setattr(fetcher, "_enforce_rate_limit", lambda: None)
     manager = DataFetcherManager(fetchers=[fetcher])
+    # fork 独有 SinaBreadthFetcher 前置会返回真实全市场数据覆盖 mock（见 base.py line 725 注释）
+    manager._sina_breadth_preflight_enabled = False
     monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
     monkeypatch.setattr(sentiment, "DataFetcherManager", lambda: manager)
 

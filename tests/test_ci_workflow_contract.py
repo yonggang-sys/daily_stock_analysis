@@ -166,7 +166,9 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
-    assert backend_tests_job["needs"] == ["changes"]
+    # fork 的 ci.yml 给 backend-tests 加了 ai-governance 门禁（needs: [changes, ai-governance]），
+    # 上游是 needs: [changes]。docs-contract-tests 仍保持 [changes]，故只改这一处。
+    assert backend_tests_job["needs"] == ["changes", "ai-governance"]
     assert backend_tests_job["if"] == "needs.changes.outputs.backend == 'true'"
     assert backend_tests_job["strategy"]["fail-fast"] == "false"
     assert backend_tests_job["strategy"]["matrix"]["shard"] == ["1", "2", "3"]
@@ -191,14 +193,16 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "docs-contract-tests",
     ]
     assert backend_gate_job["if"] == "always()"
-    assert docker_job["needs"] == ["changes"]
+    # fork ci.yml 同样给 docker-build 加了 ai-governance 门禁
+    assert docker_job["needs"] == ["changes", "ai-governance"]
     assert docker_job["if"] == (
         "needs.changes.outputs.docker == 'true' || "
         "github.event_name != 'pull_request'"
     )
     assert desktop_tests_job["needs"] == ["changes"]
     assert desktop_tests_job["if"] == "needs.changes.outputs.desktop == 'true'"
-    assert web_gate_job["needs"] == ["changes"]
+    # fork ci.yml 同样给 web-gate 加了 ai-governance 门禁
+    assert web_gate_job["needs"] == ["changes", "ai-governance"]
     expected_runtime_if = (
         "needs.changes.outputs.frontend_runtime == 'true' || "
         "github.event_name != 'pull_request'"

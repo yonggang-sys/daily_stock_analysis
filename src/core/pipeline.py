@@ -4792,15 +4792,11 @@ class StockAnalysisPipeline:
                                 )
                         elif result and not result.success:
                             logger.warning(
-                                f"[{code}] Analysis result marked as failed, excluded from summary: "
+                                f"[{code}] Analysis result marked as failed, "
+                                f"keeping failure placeholder: "
                                 f"{result.error_message or 'unknown reason'}"
                             )
-                        elif result and not result.success:
-                            logger.warning(
-                                f"[{code}] Analysis result marked as failed, excluded from summary: "
-                                f"{result.error_message or 'unknown reason'}"
-                            )
-                            # 方案1：失败也保留占位块，使报告股票数恒等于 STOCK_LIST 长度
+                            # 失败也保留占位块，使报告股票数恒等于 STOCK_LIST 长度
                             placeholder = self._make_failure_placeholder(
                                 code, getattr(result, "name", None),
                                 result.error_message or "未知原因",
