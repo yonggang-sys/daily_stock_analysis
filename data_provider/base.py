@@ -1640,7 +1640,7 @@ class DataFetcherManager:
                 self._sina_breadth_fetcher = fetcher
                 return fetcher
             except Exception as exc:
-                logger.warning("[SinaBreadthFetcher] 初始化失败: %s", exc)
+                logger.warning("[SinaBreadthFetcher] initialization failed: %s", exc)
                 self._sina_breadth_fetcher = None
                 return None
 

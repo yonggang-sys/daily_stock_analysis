@@ -194,7 +194,7 @@ class SinaBreadthFetcher(BaseFetcher):
 
         logger.info(
             "[SinaBreadthFetcher] snapshot symbols=%d pages=%d pages_failed=%d up=%d down=%d flat=%d "
-            "limit_up=%d limit_down=%d amount=%.0f亿 elapsed=%.2fs",
+            "limit_up=%d limit_down=%d amount=%.0f (100M CNY) elapsed=%.2fs",
             stats["total_symbols"],
             self._pages,
             failed_pages,

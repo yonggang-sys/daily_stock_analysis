@@ -2357,7 +2357,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
         # 全部直连源失败 / 过滤后为空 → 本地缓存兜底
         cached = self._load_cache(query, stock_terms)
         if cached is not None and cached.results:
-            logger.info("[DirectNews] 全部直连源失败，使用本地缓存兜底（%s 条）", len(cached.results))
+            logger.info("[DirectNews] all direct sources failed, falling back to local cache (%s items)", len(cached.results))
             cached.search_time = time.time() - started
             return cached
 
@@ -2392,7 +2392,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
                     try:
                         items = fut.result()
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("[DirectNews] 源 %s 异常: %s", name, exc)
+                        logger.warning("[DirectNews] source %s error: %s", name, exc)
                         items = []
                     valid = [it for it in items if self._is_valid(it, days)]
                     if len(valid) >= self.MIN_VALID:
@@ -2403,7 +2403,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
                         break
                     partials.append((len(valid), valid))
             except FuturesTimeoutError:
-                logger.warning("[DirectNews] 竞速超时(%ss)，取已有最佳结果", self.SOURCE_TIMEOUT)
+                logger.warning("[DirectNews] race timeout (%ss), using best partial result", self.SOURCE_TIMEOUT)
 
         if winner:
             return winner
@@ -2416,7 +2416,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
         try:
             return getattr(self, src["method"])(days)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[DirectNews] %s 抓取失败: %s", src["name"], exc)
+            logger.warning("[DirectNews] %s fetch failed: %s", src["name"], exc)
             return []
 
     # ---- 有效性 / 时间窗 ----
@@ -2544,7 +2544,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
             with open(self._cache_path, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False)
         except OSError as exc:
-            logger.warning("[DirectNews] 写缓存失败: %s", exc)
+            logger.warning("[DirectNews] cache write failed: %s", exc)
 
     def _load_cache(self, query: str, stock_terms: List[str]) -> Optional[SearchResponse]:
         # 1) 内存
@@ -2604,7 +2604,7 @@ class DirectNewsSearchProvider(BaseSearchProvider):
                 return None
             return DirectNewsSearchProvider._parse_jsonp(resp.text)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[DirectNews] GET %s 失败: %s", url, exc)
+            logger.warning("[DirectNews] GET %s failed: %s", url, exc)
             return None
 
     @staticmethod
@@ -2921,8 +2921,8 @@ class SearchService:
             searxng_public_instances_enabled = False
             direct_news_enabled = False
             logger.info(
-                "NEWS_SEARCH_ENABLED=false：本时段禁用新闻搜索（零配额），"
-                "跳过全部搜索 provider 初始化"
+                "NEWS_SEARCH_ENABLED=false: news search disabled for this period (zero quota), "
+                "skipping all search provider initialization"
             )
         self._constructor_kwargs: Dict[str, Any] = {
             "bocha_keys": list(bocha_keys or []),
@@ -3014,7 +3014,8 @@ class SearchService:
             and not self._providers
         ):
             self._providers.insert(0, DirectNewsSearchProvider())
-            logger.info("已启用 DirectNews 零 Key 直连新闻源（无 Key provider 时领航；东财/同花顺/财联社/新浪 并行竞速）")
+            logger.info("DirectNews keyless direct news source enabled (leading when no keyed provider; "
+                        "Eastmoney/THS/CLS/Sina parallel race)")
 
         if not self._providers:
             logger.warning("No search capability configured; news search will be unavailable")
