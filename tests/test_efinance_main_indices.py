@@ -373,6 +373,8 @@ class TestEfinanceMainIndices(unittest.TestCase):
             },
         )
         manager = DataFetcherManager(fetchers=[fetcher, backup_fetcher])
+        # Fork-only Sina breadth preflight would hit the real network and shadow the mock.
+        manager._sina_breadth_preflight_enabled = False
         with patch.dict(sys.modules, {"efinance": fake_invalid}):
             with patch.object(fetcher, "_set_random_user_agent", return_value=None), patch.object(
                 fetcher, "_enforce_rate_limit", return_value=None

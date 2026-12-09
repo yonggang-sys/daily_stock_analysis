@@ -683,6 +683,8 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
             ]
         )
         manager = DataFetcherManager(fetchers=[fetcher, _BackupMarketStatsFetcher()])
+        # Fork-only Sina breadth preflight would hit the real network and shadow the mock.
+        manager._sina_breadth_preflight_enabled = False
         with patch.object(manager, "_get_tickflow_fetcher", return_value=None), patch.object(
             fetcher, "_get_china_now", return_value=datetime(2026, 3, 17, 20, 0)
         ), patch.object(fetcher, "_check_rate_limit"):

@@ -60,6 +60,8 @@ def test_tencent_market_stats_runs_last_and_aggregates_exchange_quotes(monkeypat
     tencent.priority = -1
     primary = SimpleNamespace(name="EfinanceFetcher", priority=0, get_market_stats=MagicMock())
     manager = DataFetcherManager(fetchers=[tencent, primary])
+    # Fork-only Sina breadth preflight would hit the real network and shadow the mock.
+    manager._sina_breadth_preflight_enabled = False
     monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
     primary.get_market_stats.return_value = {"up_count": 99}
 
@@ -94,6 +96,8 @@ def test_tencent_market_stats_runs_last_and_aggregates_exchange_quotes(monkeypat
 def test_tencent_sentiment_uses_closing_quotes_only(monkeypatch, active_timestamp):
     _set_market_roster(monkeypatch, ("600000.SH", "600001.SH", "000001.SZ", "920001.BJ"))
     manager = DataFetcherManager(fetchers=[TencentFetcher()])
+    # Fork-only Sina breadth preflight would hit the real network and shadow the mock.
+    manager._sina_breadth_preflight_enabled = False
     monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
     now = datetime(2026, 12, 7, 16)
     monkeypatch.setattr(market_sentiment, "get_market_now", lambda _: now)

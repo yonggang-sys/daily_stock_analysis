@@ -114,6 +114,8 @@ def test_invalid_akshare_quotes_continue_fallback(monkeypatch, sina_has_quotes) 
 
     monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", get_spot)
     manager = DataFetcherManager(fetchers=[AkshareFetcher(sleep_min=0, sleep_max=0)])
+    # Fork-only Sina breadth preflight would hit the real network and shadow the mock.
+    manager._sina_breadth_preflight_enabled = False
     monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
     monkeypatch.setattr("src.market_analyzer.DataFetcherManager", lambda: manager)
     analyzer = MarketAnalyzer(region="cn", config=SimpleNamespace(report_language="en"))
