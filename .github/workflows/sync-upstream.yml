@@ -36,6 +36,9 @@ concurrency:
 
 permissions:
   contents: write
+  # GitHub App 推送含 .github/workflows/* 的合并提交需要 workflows:write
+  # 2026-12-09 schedule 首次真 push 因缺此项被拒（dry run 掩盖了问题）
+  workflows: write
 
 jobs:
   sync:
