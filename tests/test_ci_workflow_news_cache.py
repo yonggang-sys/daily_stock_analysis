@@ -129,4 +129,20 @@ check("CI workflow" in block and "refresh_news_cache.py" in block and "ci-report
       "注释明确 workflow 负责恢复/刷新/发布", block[:200])
 
 print("\nTOTAL pass=%d fail=%d" % (_pass, _fail))
-sys.exit(1 if _fail else 0)
+
+
+def test_ci_workflow_news_cache_contract():
+    """Pytest 收集入口：顶层 check 结果在此转为断言。
+
+    本文件历史上是独立脚本（顶层 sys.exit），被 pytest 当模块 import 时
+    SystemExit 触发 INTERNALERROR、no tests ran（CI#29 exit 3）。
+    顶层检查逻辑保留以兼容 `python tests/test_ci_workflow_news_cache.py` 直跑，
+    此处提供 test 函数让 pytest 能把失败正常计入结果。
+    """
+    assert _fail == 0, (
+        "CI news cache contract failed: %d check(s) failed (see PASS/FAIL above)" % _fail
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(1 if _fail else 0)
