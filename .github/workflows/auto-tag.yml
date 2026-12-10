@@ -1,4 +1,4 @@
-name: Auto Tag
+name: 版本打标（按 commit 标记）
 
 # 触发条件：当代码 push 到 main 分支时
 on:

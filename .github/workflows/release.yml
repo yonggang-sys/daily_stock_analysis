@@ -1,4 +1,4 @@
-name: Release
+name: 版本发布（打包 + 发布）
 
 on:
   push:

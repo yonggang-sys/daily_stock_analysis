@@ -1,4 +1,4 @@
-name: Network Smoke
+name: 数据源连通性巡检
 
 on:
   schedule:

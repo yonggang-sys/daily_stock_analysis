@@ -1,7 +1,7 @@
 # 自动关闭过期的 Issues 和 PR
 # 每天检查一次，标记长时间无响应的 issues/PRs
 
-name: Stale Issues & PRs
+name: 陈旧 PR 自动清理
 
 on:
   schedule:
