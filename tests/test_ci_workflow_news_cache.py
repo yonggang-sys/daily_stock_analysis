@@ -3,7 +3,8 @@
 
 钉死三件事：
 1. 恢复步有可读的时效日志（saved_at / 条数 / TTL 判定），"恢复成功 N bytes" 不再掩盖陈旧缓存；
-2. 独立刷新步位于 actions/cache@v5 之后、发布步之前，且调用 --refresh；
+2. 步骤顺序为 actions/cache@v5 -> 恢复新闻缓存 -> 刷新(--refresh) -> 发布(ci-reports)；
+   恢复步必须排在 actions/cache@v5 之后，否则跨 run 缓存会被 cache 旧快照覆盖；
 3. --inspect 只读、--refresh 失败不阻断（返回 0）且保留原缓存。
 """
 
@@ -46,24 +47,28 @@ def load_script():
     return mod
 
 
-print("[1] workflow 步骤顺序：恢复日志 -> cache restore -> 刷新 -> 发布")
+print("[1] workflow 步骤顺序：cache restore -> 恢复新闻缓存 -> 刷新 -> 发布（ci-reports）")
 wf = rd(WF)
+# 顺序锚点必须唯一且递增：恢复步移到 actions/cache@v5 之后，避免被 cache 旧快照覆盖。
+# 恢复步内有 --inspect（刷新步前也有），不能再用它锚定"恢复"位置，改用唯一的步骤名。
 needles = [
-    "python tools/refresh_news_cache.py --inspect",
     "uses: actions/cache@v5",
-    "- name: 刷新新闻缓存（零 LLM / 零 Key 直连）",
+    "- name: 恢复新闻缓存（跨 run 持久化）",
     "python tools/refresh_news_cache.py --refresh",
-    "git add -f data/news_cache.json",
+    "git push -f origin ci-publish:refs/heads/ci-reports",
 ]
 positions = []
 for needle in needles:
     check(needle in wf, "workflow 含: " + needle[:52])
     positions.append(wf.find(needle) if needle in wf else -1)
 if all(p >= 0 for p in positions):
-    check(positions == sorted(positions), "先补日志、再抓新闻、最后发布（顺序正确）",
+    check(positions == sorted(positions),
+          "先恢复数据缓存、再恢复新闻缓存、然后刷新、最后发布到 ci-reports（顺序正确）",
           str(positions))
 else:
-    check(False, "先补日志、再抓新闻、最后发布（顺序正确）", "缺步骤")
+    check(False, "先恢复数据缓存、再恢复新闻缓存、然后刷新、最后发布到 ci-reports（顺序正确）", "缺步骤")
+check("git add -f data/news_cache.json" in wf,
+      "新闻缓存纳入 ci-reports 发布清单")
 
 print("[2] 刷新脚本契约")
 src = rd(SCRIPT)
