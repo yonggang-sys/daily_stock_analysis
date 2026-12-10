@@ -1695,6 +1695,13 @@ class Config:
     # === 系统配置 ===
     max_workers: int = 3  # 低并发防封禁
     per_stock_timeout_seconds: int = 300  # 单股超时隔离上限（秒，0 表示不限时）
+    # LiteLLM Router 单模型重试次数（attempts = 1 + retries）。默认 1：
+    # 2026-12-10 实测 gemini-4-hydrogen 503/invalid_json 时每次重试多耗 18~30s，
+    # 2 次重试叠加数据源重试会吃光单股预算；降到 1 次仍保留一次瞬时抖动自愈。
+    llm_router_num_retries: int = 1
+    # LLM 阶段独立预算（秒）：数据获取完成后重置单股 deadline，避免数据源重试
+    # 挤占 LLM 时间。0 表示不重置、沿用整股 deadline（回退开关）。
+    llm_stage_timeout_seconds: int = 90
     debug: bool = False
     http_proxy: Optional[str] = None  # HTTP 代理 (例如: http://127.0.0.1:10809)
     https_proxy: Optional[str] = None # HTTPS 代理
@@ -2741,6 +2748,19 @@ class Config:
                 os.getenv('PER_STOCK_TIMEOUT_SECONDS'),
                 300,
                 field_name='PER_STOCK_TIMEOUT_SECONDS',
+                minimum=0,
+            ),
+            llm_router_num_retries=parse_env_int(
+                os.getenv('LLM_ROUTER_NUM_RETRIES'),
+                1,
+                field_name='LLM_ROUTER_NUM_RETRIES',
+                minimum=0,
+                maximum=5,
+            ),
+            llm_stage_timeout_seconds=parse_env_int(
+                os.getenv('LLM_STAGE_TIMEOUT_SECONDS'),
+                90,
+                field_name='LLM_STAGE_TIMEOUT_SECONDS',
                 minimum=0,
             ),
             debug=os.getenv('DEBUG', 'false').lower() == 'true',

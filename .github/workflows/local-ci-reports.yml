@@ -602,6 +602,10 @@ jobs:
           MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '3' }}
           # 单股分析超时（2026-12-08 治本：默认 300s 会让一只卡住的个股拖满 5 分钟并丢弃结果）
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || '120' }}
+          # LiteLLM Router 单模型重试次数（2026-12-10：降低 503/invalid_json 无效重试耗时，attempts=1+retries）
+          LLM_ROUTER_NUM_RETRIES: ${{ vars.LLM_ROUTER_NUM_RETRIES || '1' }}
+          # LLM 阶段独立预算（2026-12-10：数据获取后重置单股 deadline，避免数据源重试挤占 LLM 时间；0=沿用整股预算）
+          LLM_STAGE_TIMEOUT_SECONDS: ${{ vars.LLM_STAGE_TIMEOUT_SECONDS || '90' }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true
           ENABLE_CHIP_DISTRIBUTION: ${{ vars.ENABLE_CHIP_DISTRIBUTION || secrets.ENABLE_CHIP_DISTRIBUTION || 'false' }}
           # 实时行情数据源优先级（腾讯有量比且稳定，推荐首选）

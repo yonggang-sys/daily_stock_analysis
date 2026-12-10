@@ -109,6 +109,7 @@ from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_an
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.core.stock_execution_context import (
     StockCancellationToken,
+    get_current_stock_cancellation as _get_current_stock_cancellation,
     is_current_stock_cancelled as _is_current_stock_cancelled,
     set_current_stock_cancellation,
 )
@@ -291,7 +292,19 @@ class _DaemonThreadStockExecutor:
                 self._release_locked(future)
 
     def _watch(self, code, future, token, work_done) -> None:
-        work_done.wait(timeout=token.remaining_seconds())
+        # 2026-12-10: poll instead of a single wait so an LLM-stage deadline
+        # refresh (token.refresh_deadline) is honoured. The worker still aborts
+        # cooperatively via token.is_cancelled() the moment the deadline passes.
+        _poll = 0.5
+        while not work_done.is_set():
+            remaining = token.remaining_seconds()
+            if remaining is None:
+                work_done.wait()
+                break
+            if remaining <= 0:
+                break
+            if work_done.wait(timeout=min(remaining, _poll)):
+                break
         with self._condition:
             if future.done():
                 return
@@ -676,6 +689,28 @@ class StockAnalysisPipeline:
             logger.error(f"{stock_name}({code}) failed to fetch/save data: {e}")
             return False, error_msg
 
+    def _refresh_llm_stage_deadline(self, code: str) -> None:
+        """Give the LLM stage its own time budget, independent of data fetching.
+
+        2026-12-10: the whole-stock deadline starts at dispatch and covers data
+        fetch + news + LLM. When data sources retry (Eastmoney 60s timeout ->
+        Sina fallback), the LLM stage is left with too little time and the stock
+        is cancelled right as the model starts answering (600886: 107s fetch,
+        only 43s left, LLM needs 44~94s). Refreshing to a dedicated LLM budget
+        here keeps the per-stock safety net (watchdog still polls) while making
+        room for the model to finish.
+        """
+        budget = int(getattr(self.config, "llm_stage_timeout_seconds", 0) or 0)
+        if budget <= 0:
+            return
+        token = _get_current_stock_cancellation()
+        if token is None:
+            return
+        token.refresh_deadline(budget)
+        logger.info(
+            "[%s] LLM stage deadline refreshed to %ss budget", code, budget
+        )
+
     def analyze_stock(
         self,
         code: str,
@@ -957,6 +992,8 @@ class StockAnalysisPipeline:
             if use_agent:
                 logger.info(f"{log_stock_name}({code}) enabling Agent mode for analysis")
                 self._emit_progress(58, f"{stock_name}：正在切换 Agent 分析链路")
+                # 2026-12-10: Agent 链路同样给 LLM 独立预算（数据与新闻已就绪）
+                self._refresh_llm_stage_deadline(code)
                 return self._analyze_with_agent(
                     code,
                     report_type,
@@ -1176,6 +1213,8 @@ class StockAnalysisPipeline:
             self._emit_progress(64, f"{stock_name}：正在请求 LLM 生成报告")
             if _is_current_stock_cancelled():
                 return None
+            # 2026-12-10: 数据获取完成后给 LLM 独立预算，避免重试挤占导致误超时
+            self._refresh_llm_stage_deadline(code)
             llm_started_at = time.monotonic()
             try:
                 record_llm_run_started(

@@ -47,6 +47,26 @@ class StockCancellationToken:
             return None
         return max(0.0, self._deadline - time.monotonic())
 
+    def refresh_deadline(self, seconds: Optional[float]) -> None:
+        """Reset this token's deadline to ``now + seconds``.
+
+        Used to give the LLM stage its own budget after data fetching consumed
+        most of the original whole-stock deadline (2026-12-10: 600886 spent
+        107s fetching and had only 43s left for LLM, which then timed out).
+        A falsy/None value is ignored so misconfiguration cannot disable the
+        original safety deadline. Never extends an already-cancelled token.
+        """
+        if self._event.is_set():
+            return
+        try:
+            value = float(seconds) if seconds is not None else 0.0
+        except (TypeError, ValueError):
+            return
+        if value <= 0:
+            return
+        with self._lock:
+            self._deadline = time.monotonic() + value
+
     def start_with_cleanup(self, start: Callable[[], _T], cleanup: Callable[[_T], None]) -> _T:
         """Make starting a local process and registering its cleanup atomic."""
         with self._lock:

@@ -3413,7 +3413,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 self._router = create_router(
                     prepared_router_model_list,
                     routing_strategy="simple-shuffle",
-                    num_retries=2,
+                    # 2026-12-10: 可配置重试次数，降低 503/invalid_json 下的无效重试耗时
+                    num_retries=int(getattr(config, 'llm_router_num_retries', 1)),
                     router_factory=Router if Router is not create_router else None,
                     config=config,
                 )
@@ -3470,7 +3471,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 self._router = create_router(
                     prepared_legacy_model_list,
                     routing_strategy="simple-shuffle",
-                    num_retries=2,
+                    # 2026-12-10: 可配置重试次数，降低 503/invalid_json 下的无效重试耗时
+                    num_retries=int(getattr(config, 'llm_router_num_retries', 1)),
                     router_factory=Router if Router is not create_router else None,
                     config=config,
                 )
