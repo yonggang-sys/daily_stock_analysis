@@ -1,4 +1,4 @@
-name: Docker Manual Publish
+name: 镜像发布（手动）
 
 on:
   workflow_dispatch:

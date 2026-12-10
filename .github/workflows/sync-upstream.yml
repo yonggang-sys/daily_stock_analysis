@@ -1,4 +1,4 @@
-name: Sync upstream
+name: 上游同步（每日）
 
 # 目的：让 fork 与上游 ZhuLinsen/daily_stock_analysis 的同步无人值守。
 #
