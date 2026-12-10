@@ -44,11 +44,12 @@ on:
           - close    # 北京 15:30 - 收盘
           - adhoc
 
-# 并发控制：按「事件 + 时段/分支」分组，外部三时点互不取消。
-# cancel-in-progress 由 true 改为 false：本作业历史最长跑到 1h05m，
-# 被新触发静默取消会表现为「以为触发了、实际没有产出」，是外部触发场景的典型陷阱。
+# 并发控制：统一 group=stock-analysis，repository_dispatch 与 push(ci-trigger)
+# 同点触发时严格串行排队（cancel-in-progress=false），避免并行跑两遍烧双倍 LLM 额度。
+# 不取消在跑的作业：本作业历史最长跑到 1h05m，被新触发静默取消会表现为
+# 「以为触发了、实际没有产出」，是外部触发场景的典型陷阱。
 concurrency:
-  group: stock-analysis-${{ github.event_name }}-${{ github.event.client_payload.slot || github.event.inputs.slot || github.ref_name }}
+  group: stock-analysis
   cancel-in-progress: false
 
 jobs:
@@ -75,6 +76,7 @@ jobs:
         run: sleep 5
       
       - name: 去重检查（双触发保护）
+        id: dedup
         # 外部定时器(cron-job.org 等 SaaS，POST /dispatches 触发 repository_dispatch)
         # 与本机 WorkBuddy 自动化同时触发同一样时段时，避免两边都跑一遍主分析(耗 LLM 配额)。
         # 逻辑：若 ci-reports 已有「今天且 90 分钟内」的新鲜报告，说明另一路触发已产出，本 run 跳过主分析。
@@ -106,17 +108,20 @@ jobs:
           if [ "$GEN_DAY" = "$TODAY" ] && [ "$DIFF" -ge 0 ] && [ "$DIFF" -le 90 ]; then
             echo "⏭️ 本时段已有 ${DIFF} 分钟前新鲜报告，跳过主分析与取数"
             touch SKIP_ANALYSIS
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "✅ 无新鲜报告，完整运行"
           fi
       
       - name: 设置 Python 环境
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       
       - name: 安装依赖
+        if: steps.dedup.outputs.skip != 'true'
         run: |
           pip install -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
@@ -125,30 +130,13 @@ jobs:
         run: |
           mkdir -p data logs reports .cache
 
-      - name: 恢复新闻缓存（跨 run 持久化）
-        # DirectNewsSearchProvider 将上次成功抓取的新闻写入 data/news_cache.json；
-        # 从 ci-reports 分支拉回上一 run 的缓存，作为本次抓取的兜底/续接，实现跨 run 持久化。
-        # 首次运行或缓存缺失时静默跳过，不影响主流程。
-        run: |
-          mkdir -p data
-          CACHE_URL="https://raw.githubusercontent.com/${{ github.repository }}/ci-reports/data/news_cache.json"
-          if curl -fsSL --max-time 25 "$CACHE_URL" -o data/news_cache.json 2>/dev/null; then
-            echo "✅ 已从 ci-reports 恢复新闻缓存（$(wc -c < data/news_cache.json) bytes）"
-          else
-            echo "ℹ️ 无历史新闻缓存（首次运行/缓存缺失），将全新抓取"
-            rm -f data/news_cache.json
-          fi
-          # 字节数≠有效性：打印条目数 / 最新 saved_at / TTL 判定，
-          # 避免"恢复成功 865308 bytes"掩盖整份 2 个月前的陈旧缓存。
-          python tools/refresh_news_cache.py --inspect
-
       - name: 设置日期与触发时段环境变量
         env:
           PAYLOAD_SLOT: ${{ github.event.client_payload.slot }}
           INPUT_SLOT: ${{ github.event.inputs.slot }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
-          echo "TODAY=$(date +%Y%m%d)" >> $GITHUB_ENV
+          echo "TODAY=$(TZ='Asia/Shanghai' date +%Y%m%d)" >> $GITHUB_ENV
           # 时段优先级：repository_dispatch payload > workflow_dispatch input > push 提交信息 [slot=xxx] > adhoc
           # pre=北京08:30盘前 / noon=北京11:45午盘 / close=北京15:30收盘
           SLOT="$PAYLOAD_SLOT"
@@ -169,6 +157,7 @@ jobs:
           echo "触发时段: $SLOT（事件: ${{ github.event_name }}）/ 新闻搜索(News): $NEWS_ENABLED"
 
       - name: 恢复数据缓存
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/cache@v5
         with:
           path: |
@@ -178,45 +167,39 @@ jobs:
           restore-keys: |
             stock-data-
 
+      - name: 恢复新闻缓存（跨 run 持久化）
+        if: steps.dedup.outputs.skip != 'true'
+        # DirectNewsSearchProvider 将上次成功抓取的新闻写入 data/news_cache.json；
+        # 从 ci-reports 分支拉回上一 run 的缓存，作为本次抓取的兜底/续接，实现跨 run 持久化。
+        # 必须放在「恢复数据缓存」(actions/cache@v5) 之后：否则 ci-reports 拉回的缓存会被
+        # cache 命中后的旧快照覆盖，等于白恢复。首次运行或缓存缺失时静默跳过。
+        run: |
+          mkdir -p data
+          CACHE_URL="https://raw.githubusercontent.com/${{ github.repository }}/ci-reports/data/news_cache.json"
+          if curl -fsSL --max-time 25 "$CACHE_URL" -o data/news_cache.json 2>/dev/null; then
+            echo "✅ 已从 ci-reports 恢复新闻缓存（$(wc -c < data/news_cache.json) bytes）"
+          else
+            echo "ℹ️ 无历史新闻缓存（首次运行/缓存缺失），将全新抓取"
+            rm -f data/news_cache.json
+          fi
+          # 字节数≠有效性：打印条目数 / 最新 saved_at / TTL 判定，
+          # 避免"恢复成功 865308 bytes"掩盖整份 2 个月前的陈旧缓存。
+          python tools/refresh_news_cache.py --inspect
+
       # 零 LLM 模式下 main.py 被跳过、ci_emit.py 也不产出新闻，
       # 若没有独立抓取步，_save_cache 永不触发，缓存会永远停在首次快照，
       # 而恢复/发布步只是把同一份陈旧文件反复搬运。此步放在 cache restore
       # 之后（避免被旧快照覆盖），抓到新条目后由发布步推回 ci-reports。
       - name: 刷新新闻缓存（零 LLM / 零 Key 直连）
+        if: steps.dedup.outputs.skip != 'true'
         run: |
           echo "--- 刷新前缓存状态（cache restore 后）---"
           python tools/refresh_news_cache.py --inspect
           echo "--- 四路直连抓取并写缓存 ---"
           python tools/refresh_news_cache.py --refresh
 
-      - name: Key 连通性预检
-        run: |
-          echo "=========================================="
-          echo "🔑 LLM Key 配置检查"
-          echo "=========================================="
-          python -c "
-          import os
-          keys = {
-            'Gemini': os.getenv('GEMINI_API_KEY'),
-            'DeepSeek': os.getenv('DEEPSEEK_API_KEY'),
-            'OpenAI': os.getenv('OPENAI_API_KEY'),
-            'Anthropic': os.getenv('ANTHROPIC_API_KEY'),
-            'AIHubMix': os.getenv('AIHUBMIX_KEY'),
-            'LiteLLM': os.getenv('LITELLM_API_KEY'),
-          }
-          configured = 0
-          for name, key in keys.items():
-            if key:
-              configured += 1
-              print(f'  {name}: ✅ 已配置')
-            else:
-              print(f'  {name}: ⚪ 未配置')
-          print(f'\n共 {configured}/{len(keys)} 个 key 已配置')
-          if configured == 0:
-            print('⚠️ 警告：未配置任何 LLM key')
-          "
-      
       - name: 执行股票分析
+        if: steps.dedup.outputs.skip != 'true'
         # 零 LLM 模式：未配置任何 LLM 密钥时跳过主分析
         # （secrets 上下文不可用于 step if 条件，改为在 run 内判断 env 注入的密钥值）
         env:
@@ -632,7 +615,8 @@ jobs:
           #  选股/热点等结构化产出由 ci_emit 步独立产出，不依赖此步）
           if [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${LITELLM_API_KEY:-}" ] \
              && [ -z "${OPENAI_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
-             && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${AIHUBMIX_KEY:-}" ]; then
+             && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${AIHUBMIX_KEY:-}" ] \
+             && [ -z "${LLM_CHANNELS:-}" ] && [ -z "${MODELFLARE_KEY:-}" ]; then
             echo "ℹ️ 零 LLM 模式：未配置 LLM 密钥，跳过主分析（选股由 ci_emit 独立产出）"
             exit 0
           fi
@@ -755,7 +739,7 @@ jobs:
           fi
 
           # 检查今日是否已有成功产物，避免重复全量分析
-          TODAY=$(date +%Y%m%d)
+          TODAY=$(TZ='Asia/Shanghai' date +%Y%m%d)
           if [ -f "reports/.analysis_done" ] && [ "$(cat reports/.analysis_done)" = "$TODAY" ]; then
             echo "✅ 今日分析产物已存在，跳过重复执行"
             ls -lh reports/report_*.md 2>/dev/null || true
@@ -802,7 +786,7 @@ jobs:
       
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.dedup.outputs.skip != 'true'
         with:
           name: analysis-reports-${{ github.run_number }}
           path: |
@@ -813,7 +797,7 @@ jobs:
       - name: CI 取数产出（选股/热点/资金流）
         # 沙箱屏蔽东财 clist/push2his，本地无法复现；GitHub Runner 出网无屏蔽，在此产出。
         # 零 LLM 模式：main.py 可能在无 key 时跳过，此处始终运行以产出选股 reco.json。
-        if: always()
+        if: always() && steps.dedup.outputs.skip != 'true'
         id: ci_emit
         env:
           # 网络优化：超时、重试、连接池、缓存 TTL
@@ -832,15 +816,23 @@ jobs:
             echo "⏭️ 去重：本时段已有另一路触发产出的新鲜报告，跳过取数"
             exit 0
           fi
+          EMIT_OK=0
           for attempt in 1 2 3; do
             echo "ci_emit 尝试 $attempt/3..."
-            python ci_emit.py && break
+            if python ci_emit.py; then
+              EMIT_OK=1
+              break
+            fi
             if [ $attempt -lt 3 ]; then
               WAIT=$((60 * attempt))
               echo "⏳ 等待 ${WAIT} 秒后重试..."
               sleep ${WAIT}
             fi
           done
+          if [ "$EMIT_OK" != "1" ]; then
+            echo "❌ ci_emit 在 3 次尝试后均失败，无法产出选股/热点/资金流"
+            exit 1
+          fi
           echo "✅ ci_emit 完成（reco/hotspot/holding_fundflow/latest.meta）"
       
       - name: CI 取数失败告警
@@ -852,7 +844,7 @@ jobs:
       - name: 发布报告 + 结构化 JSON 到 ci-reports 分支（供本地仪表盘免 token 拉取）
         # 零 LLM 模式：发布门槛不再强依赖 LLM 报告(report_*.md)；
         # 只要 ci_emit 产出的结构化 JSON(reco.json 等) 存在即发布，保证选股结论持续更新。
-        if: always()
+        if: always() && steps.dedup.outputs.skip != 'true'
         env:
           CI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
         run: |
@@ -927,7 +919,7 @@ jobs:
           fi
 
       - name: 显示运行结果
-        if: always()
+        if: always() && steps.dedup.outputs.skip != 'true'
         run: |
           echo ""
           echo "=========================================="
@@ -940,25 +932,7 @@ jobs:
             echo "⚠️ 未生成报告文件"
           fi
           echo ""
-          if [ -f "logs/stock_analysis_$(date +%Y%m%d).log" ]; then
+          if [ -f "logs/stock_analysis_$(TZ='Asia/Shanghai' date +%Y%m%d).log" ]; then
             echo "📜 最近日志（最后 30 行）:"
             tail -30 logs/stock_analysis_*.log 2>/dev/null || echo "无日志"
           fi
-
-  notify-on-failure:
-    runs-on: ubuntu-26.04
-    needs: analyze
-    if: failure()
-    steps:
-      - name: 任务失败通知
-        run: |
-          echo "=========================================="
-          echo "❌ 每日股票分析任务失败"
-          echo "=========================================="
-          echo "Run #${{ github.run_number }}"
-          echo "请检查 Actions 日志：https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          echo "常见失败原因："
-          echo "  1. LLM API 限流/超时 → 检查是否有备用 key"
-          echo "  2. 数据源网络波动 → 已配置自动重试，仍失败请检查日志"
-          echo "  3. 配置缺失 → 检查 Secrets/Variables 设置"
-          echo "=========================================="
