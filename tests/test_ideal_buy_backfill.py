@@ -4,10 +4,12 @@
 from src.analyzer import AnalysisResult, validate_sniper_price_sanity
 
 
-def _result(*, decision_type: str = "buy", with_ideal: bool = False) -> AnalysisResult:
+def _result(*, decision_type: str = "buy", with_ideal: bool = False, ideal_raw=None) -> AnalysisResult:
     sp = {}
     if with_ideal:
         sp["ideal_buy"] = "13.00"
+    if ideal_raw is not None:
+        sp["ideal_buy"] = ideal_raw
     return AnalysisResult(
         code="600537",
         name="绿发电力",
@@ -72,3 +74,21 @@ def test_no_dashboard_is_noop():
     r.dashboard = None
     warnings = validate_sniper_price_sanity(r, _ctx(ma5=12.2), emit_log=False)
     assert isinstance(warnings, list)
+
+
+def test_invalid_raw_ideal_buy_is_not_backfilled():
+    """模型输出了但无法解析的无效价格（溢出/无命名参考）应保留 None，供既有校验表达无效语义。"""
+    for raw in (10 ** 400, "10% above MA60", "10% above resistance"):
+        r = _result(decision_type="buy", ideal_raw=raw)
+        validate_sniper_price_sanity(r, _ctx(ma5=12.2), emit_log=False)
+        sanity = r.dashboard["data_perspective"]["price_sanity"]
+        assert sanity["ideal_buy"] is None, raw
+        assert sanity.get("ideal_buy_fallback") is not True, raw
+
+
+def test_sell_decision_never_backfills_ideal_buy():
+    """卖出结论不应被回填理想买入价。"""
+    r = _result(decision_type="sell", with_ideal=False)
+    validate_sniper_price_sanity(r, _ctx(ma5=12.2), emit_log=False)
+    sp = r.dashboard["battle_plan"]["sniper_points"]
+    assert sp.get("ideal_buy") is None, sp

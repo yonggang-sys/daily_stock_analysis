@@ -1589,9 +1589,18 @@ def validate_sniper_price_sanity(
             sep = "；" if any("\u4e00" <= ch <= "\u9fff" for ch in existing_rw + warning_text) else "; "
             result.risk_warning = f"{warning_text}{sep}{existing_rw}"
 
-    # 强制补齐 ideal_buy：模型未输出/无法解析时，用 MA5 -> 支撑位 -> 现价回填。
-    # 无论结论是买入还是观察，dashboard.battle_plan.sniper_points.ideal_buy 都要有数值。
-    if ideal_buy is None and isinstance(dash, dict):
+    # 强制补齐 ideal_buy：仅当模型完全未输出理想买入价（原始值为空）且非卖出结论时，
+    # 用 MA5 -> 支撑位 -> 现价回填，避免下游拿不到数值。
+    # 若模型有原始值但无法解析（溢出/无命名参考），必须保持 None —— 既有点位校验依赖
+    # 该 None 表达“无效价格”（见 test_report_integrity 的 overflow / relative-reference 用例）。
+    raw_ideal_buy = raw_points.get("ideal_buy")
+    is_sell_decision = final_action == "sell" or decision_type == "sell"
+    if (
+        ideal_buy is None
+        and raw_ideal_buy in (None, "")
+        and not is_sell_decision
+        and isinstance(dash, dict)
+    ):
         support_level = _extract_positive_finite_float(pp.get("support_level"))
         fallback_ideal = _extract_positive_finite_float(
             price_references.get("ma5") or support_level or current_price
