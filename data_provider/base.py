@@ -15,9 +15,12 @@
 """
 
 import inspect
+import json
 import logging
+import os
 import random
 import time
+import urllib.request
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
@@ -169,6 +172,122 @@ def normalize_stock_code(stock_code: str) -> str:
             return base
 
     return code
+
+
+# === 资金流兜底：复用 CI 上一轮落盘的 holding_fundflow.json ===
+# 主分析阶段 ci_emit 尚未运行（workflow 顺序：执行分析 -> CI 取数），
+# 实时东财资金流超时/限流时，读取 ci-reports 分支上一轮发布的资金流快照作为兜底。
+# 单次 run 内缓存一次拉取结果，避免每只股票重复请求 GitHub。
+_CI_FUNDFLOW_CACHE_LOCK = RLock()
+_CI_FUNDFLOW_CACHE: Dict[str, Any] = {"loaded": False, "data": None, "fetched_at": 0.0}
+_CI_FUNDFLOW_TTL_SECONDS = 900.0  # 单次 run 内最多缓存 15 分钟
+_CI_FUNDFLOW_MAX_AGE_DAYS = 3  # 数据新鲜度上限（自然日）
+
+
+def _ci_fundflow_repo_slug() -> str:
+    """从 GitHub Actions 环境变量推断仓库 slug，默认本项目 fork。"""
+    slug = os.getenv("GITHUB_REPOSITORY", "").strip()
+    return slug or "yonggang-sys/daily_stock_analysis"
+
+
+def _parse_ci_fundflow_generated_at(raw_text: str) -> Optional[datetime]:
+    """从同批发布的 latest.meta.json 解析 generated_at（资金流文件本身无日期字段）。
+
+    meta 与 holding_fundflow.json 同一次 ci_emit 发布，时间戳可作为资金流数据时点。
+    解析失败返回 None（调用方视为新鲜度未知，保守拒绝兜底）。
+    """
+    try:
+        meta = json.loads(raw_text)
+    except (TypeError, ValueError):
+        return None
+    value = meta.get("generated_at") if isinstance(meta, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[:19] if len(text) >= 19 else text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _load_ci_fundflow_fallback() -> Optional[Dict[str, Dict[str, Any]]]:
+    """拉取并缓存 ci-reports 分支上一轮 holding_fundflow.json。
+
+    返回 {裸码: {main_net_inflow, inflow_5d, inflow_10d, source}} 或 None。
+    任一环节失败均静默返回 None（fail-open，不影响主链路）。
+    """
+    now = time.time()
+    with _CI_FUNDFLOW_CACHE_LOCK:
+        if (
+            _CI_FUNDFLOW_CACHE["loaded"]
+            and now - float(_CI_FUNDFLOW_CACHE["fetched_at"]) < _CI_FUNDFLOW_TTL_SECONDS
+        ):
+            return _CI_FUNDFLOW_CACHE["data"]
+
+    data: Optional[Dict[str, Dict[str, Any]]] = None
+    try:
+        slug = _ci_fundflow_repo_slug()
+        base = f"https://raw.githubusercontent.com/{slug}/ci-reports"
+        timeout = float(os.getenv("CI_FUNDFLOW_FETCH_TIMEOUT", "8") or 8)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        # 新鲜度依据：同批 latest.meta.json 的 generated_at
+        meta_resp = opener.open(
+            urllib.request.Request(f"{base}/reports/latest.meta.json", headers={"User-Agent": "dsa-fundflow-fallback"}),
+            timeout=timeout,
+        )
+        generated_at = _parse_ci_fundflow_generated_at(meta_resp.read().decode("utf-8", "replace"))
+        if generated_at is None:
+            logger.warning("[capital flow] ci-reports meta generated_at missing/unparsable, skip fallback")
+        else:
+            age_days = (datetime.now() - generated_at).days
+            if age_days < 0 or age_days > _CI_FUNDFLOW_MAX_AGE_DAYS:
+                logger.warning(
+                    "[capital flow] ci-reports fundflow stale (%d days > %d), skip fallback",
+                    age_days,
+                    _CI_FUNDFLOW_MAX_AGE_DAYS,
+                )
+            else:
+                resp = opener.open(
+                    urllib.request.Request(f"{base}/holding_fundflow.json", headers={"User-Agent": "dsa-fundflow-fallback"}),
+                    timeout=timeout,
+                )
+                raw = json.loads(resp.read().decode("utf-8", "replace"))
+                if isinstance(raw, dict):
+                    mapped: Dict[str, Dict[str, Any]] = {}
+                    for code, item in raw.items():
+                        if not isinstance(item, dict):
+                            continue
+                        bare = str(code).strip()
+                        entry: Dict[str, Any] = {}
+                        for src_key, dst_key in (
+                            ("main_netflow_1d", "main_net_inflow"),
+                            ("main_netflow_5d", "inflow_5d"),
+                            ("main_netflow_10d", "inflow_10d"),
+                        ):
+                            value = item.get(src_key)
+                            if isinstance(value, (int, float)):
+                                entry[dst_key] = float(value)
+                        if entry:
+                            entry["source"] = "ci_reports_cache"
+                            mapped[bare] = entry
+                    data = mapped or None
+                    if data:
+                        logger.info(
+                            "[capital flow] loaded ci-reports fundflow fallback: %d codes, generated_at=%s",
+                            len(data),
+                            generated_at.strftime("%Y-%m-%d %H:%M:%S"),
+                        )
+    except Exception as exc:  # fail-open: 网络/解析异常一律忽略
+        logger.warning("[capital flow] ci-reports fundflow fallback unavailable: %s", exc)
+
+    with _CI_FUNDFLOW_CACHE_LOCK:
+        _CI_FUNDFLOW_CACHE["loaded"] = True
+        _CI_FUNDFLOW_CACHE["data"] = data
+        _CI_FUNDFLOW_CACHE["fetched_at"] = time.time()
+    return data
 
 
 ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
@@ -5098,8 +5217,33 @@ class DataFetcherManager:
         merged_errors = list(payload.get("errors", []))
         if err and err not in merged_errors:
             merged_errors.append(err)
+
+        # 兜底：主链路 + 补充源均未拿到个股资金流时，复用 CI 上一轮落盘的资金流快照。
+        # 避免每只股票都撞东财海外超时；新鲜度与来源标记在 _load_ci_fundflow_fallback 内处理。
+        if not has_stock_flow:
+            fallback = _load_ci_fundflow_fallback()
+            cached_flow = fallback.get(str(stock_code).strip()) if fallback else None
+            if isinstance(cached_flow, dict):
+                injected = {
+                    k: v for k, v in cached_flow.items()
+                    if k != "source" and isinstance(v, (int, float))
+                }
+                if injected:
+                    stock_flow = injected
+                    has_stock_flow = True
+                    payload["stock_flow"] = injected
+                    payload["status"] = "ok"
+                    adapter_status = "ok"  # 兜底命中后原始 failed 状态不再成立
+                    payload.setdefault("source_chain", []).append(
+                        {"provider": "ci_reports_cache", "result": "ok", "duration_ms": 0}
+                    )
+                    logger.info(
+                        "[capital flow] %s injected ci-reports fundflow fallback (source=ci_reports_cache)",
+                        stock_code,
+                    )
+
         if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
-            # 主适配器失败且无补充数据源可用：保持原 failed 语义
+            # 主适配器失败且无补充数据源/兜底可用：保持原 failed 语义
             return self._build_fundamental_block(
                 "failed",
                 {},

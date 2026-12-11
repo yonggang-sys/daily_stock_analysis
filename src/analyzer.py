@@ -1589,6 +1589,37 @@ def validate_sniper_price_sanity(
             sep = "；" if any("\u4e00" <= ch <= "\u9fff" for ch in existing_rw + warning_text) else "; "
             result.risk_warning = f"{warning_text}{sep}{existing_rw}"
 
+    # 强制补齐 ideal_buy：模型未输出/无法解析时，用 MA5 -> 支撑位 -> 现价回填。
+    # 无论结论是买入还是观察，dashboard.battle_plan.sniper_points.ideal_buy 都要有数值。
+    if ideal_buy is None and isinstance(dash, dict):
+        support_level = _extract_positive_finite_float(pp.get("support_level"))
+        fallback_ideal = _extract_positive_finite_float(
+            price_references.get("ma5") or support_level or current_price
+        )
+        if fallback_ideal is not None:
+            ideal_buy = fallback_ideal
+            battle_plan = dash.get("battle_plan")
+            if not isinstance(battle_plan, dict):
+                battle_plan = {}
+                dash["battle_plan"] = battle_plan
+            sniper_points = battle_plan.get("sniper_points")
+            if not isinstance(sniper_points, dict):
+                sniper_points = {}
+                battle_plan["sniper_points"] = sniper_points
+            if sniper_points.get("ideal_buy") in (None, ""):
+                sniper_points["ideal_buy"] = f"{fallback_ideal:.2f}"
+            # 同步 diagnostic 块，使数值型 ideal_buy 可被下游读取
+            sanity = dp.get("price_sanity") if isinstance(dp.get("price_sanity"), dict) else None
+            if sanity is not None:
+                sanity["ideal_buy"] = fallback_ideal
+                sanity["ideal_buy_fallback"] = True
+            logger.info(
+                "[price_sanity] %s(%s) ideal_buy backfilled to %.2f (MA5/support fallback)",
+                getattr(result, "name", ""),
+                getattr(result, "code", ""),
+                fallback_ideal,
+            )
+
     if warnings and emit_log:
         logger.warning(
             "[price_sanity] %s(%s) sniper point sanity warnings: %s",
@@ -1603,9 +1634,14 @@ def stabilize_decision_with_structure(
     result: "AnalysisResult",
     trend_result: Any = None,
     fundamental_context: Optional[Dict[str, Any]] = None,
+    realtime_data: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Calibrate aggressive buy/sell advice with price levels and capital flow.
+
+    When capital flow is unavailable but realtime volume ratio + turnover are
+    available (Tencent quote), a buy signal is only softly downgraded (one
+    confidence notch + risk note) instead of being forced to hold/59.
 
     The LLM can overreact to one-day price movement.  This guard keeps the
     public `decision_type` enum stable while allowing richer neutral wording
@@ -1659,14 +1695,19 @@ def stabilize_decision_with_structure(
                     or _is_etf_code(result.code or "")
                 )
                 if not flow_not_covered and (decision_type == "buy" or advice_decision_type == "buy"):
-                    _downgrade_buy_without_capital_flow(
-                        result,
-                        language,
-                        current_price=current_price,
-                        support=support,
-                        resistance=resistance,
-                        flow_status=flow_reason,
-                    )
+                    if _realtime_volume_price_available(realtime_data):
+                        # 软降权：腾讯实时量比+换手率已到手，量价可交叉验证。
+                        # 保留原买入结论与技术评分，仅下调一档置信度并加风险提示。
+                        _soften_buy_without_capital_flow(result, language, flow_status=flow_reason)
+                    else:
+                        _downgrade_buy_without_capital_flow(
+                            result,
+                            language,
+                            current_price=current_price,
+                            support=support,
+                            resistance=resistance,
+                            flow_status=flow_reason,
+                        )
                 else:
                     _set_decision_stability_unavailable(
                         result,
@@ -2080,6 +2121,83 @@ def _apply_hold_watch_dashboard(
         sep = "；" if language == "zh" else "; "
         result.risk_warning = f"{result.risk_warning}{sep}{reason}" if result.risk_warning else reason
     result.buy_reason = reason or result.buy_reason
+
+
+def _realtime_volume_price_available(realtime_data: Optional[Dict[str, Any]]) -> bool:
+    """腾讯实时行情是否同时拿到有效量比与换手率（可用于量价交叉验证）。"""
+    if not isinstance(realtime_data, dict):
+        return False
+
+    def _valid(value: Any) -> bool:
+        if value is None or isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            return value > 0
+        text = str(value).strip()
+        if not text or text.upper() in {"N/A", "NA", "NONE", "NULL", "--", "-"}:
+            return False
+        return any(ch.isdigit() for ch in text)
+
+    return _valid(realtime_data.get("volume_ratio")) and _valid(realtime_data.get("turnover_rate"))
+
+
+def _soften_confidence_one_notch(value: Any) -> str:
+    """置信度下调一档：高->中、中->低、低->低（未知按低）。"""
+    text = str(value or "").strip()
+    if text in ("高", "High", "HIGH"):
+        return "中"
+    if text in ("中", "Medium", "MEDIUM"):
+        return "低"
+    return "低"
+
+
+def _soften_buy_without_capital_flow(
+    result: "AnalysisResult",
+    language: str,
+    *,
+    flow_status: str,
+) -> None:
+    """资金流缺失但实时量价可用时的软降权。
+
+    保留买入结论（decision_type/operation_advice）与技术评分（sentiment_score），
+    仅将置信度下调一档，并在风险提示中注明资金流源受限、需结合量价确认。
+    """
+    status_text = _capital_flow_status_for_stability(flow_status, language)
+    if language == "zh":
+        note = f"{status_text}，实时量价可用但资金流源受限，请结合量价确认。"
+    else:
+        note = f"{status_text}; capital flow source limited while realtime volume/price is available — please confirm with price-volume action."
+
+    # 1) 置信度下调一档（保留结论与评分，故不触碰 decision_type / sentiment_score）
+    old_confidence = getattr(result, "confidence_level", None)
+    result.confidence_level = _soften_confidence_one_notch(old_confidence)
+
+    # 2) 风险提示追加（去重，避免重复堆叠）
+    existing = str(getattr(result, "risk_warning", "") or "")
+    if note not in existing:
+        sep = "；" if language == "zh" else "; "
+        result.risk_warning = f"{existing}{sep}{note}" if existing else note
+
+    # 3) 记录 decision_stability：applied=软降权，保留原评分
+    dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
+    result.dashboard = dashboard
+    stability = {
+        "applied": True,
+        "soft_downgrade": True,
+        "reason": note,
+        "capital_flow_status": status_text,
+        "preserved_score": getattr(result, "sentiment_score", None),
+        "confidence_before": old_confidence,
+        "confidence_after": result.confidence_level,
+    }
+    dashboard["decision_stability"] = stability
+    _sync_stability_dashboard_fields(result)
+    logger.info(
+        "[decision_stability] Soft-downgraded buy (confidence %s->%s) because capital flow unavailable but realtime volume/price available: %s",
+        old_confidence,
+        result.confidence_level,
+        flow_status,
+    )
 
 
 def _downgrade_buy_without_capital_flow(

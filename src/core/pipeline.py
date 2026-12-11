@@ -1288,7 +1288,11 @@ class StockAnalysisPipeline:
             if result:
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
-                stabilize_decision_with_structure(result, trend_result, fundamental_context)
+                # 资金流缺失软降权：传入实时量比/换手率用于量价交叉验证
+                rt_for_stability = realtime_quote if isinstance(realtime_quote, dict) else (
+                    realtime_quote.to_dict() if hasattr(realtime_quote, "to_dict") else None
+                )
+                stabilize_decision_with_structure(result, trend_result, fundamental_context, realtime_data=rt_for_stability)
                 adjustments = apply_phase_decision_guardrails(
                     result,
                     market_phase_summary=market_phase_summary,
@@ -2256,7 +2260,11 @@ class StockAnalysisPipeline:
                     result.change_pct = realtime_data.get("change_pct")
                 action_before_guardrail = getattr(result, "action", None)
                 advice_before_guardrail = getattr(result, "operation_advice", None)
-                stabilize_decision_with_structure(result, trend_result, fundamental_context)
+                # 资金流缺失软降权：传入实时量比/换手率用于量价交叉验证
+                rt_for_stability = realtime_quote if isinstance(realtime_quote, dict) else (
+                    realtime_quote.to_dict() if hasattr(realtime_quote, "to_dict") else realtime_data
+                )
+                stabilize_decision_with_structure(result, trend_result, fundamental_context, realtime_data=rt_for_stability)
                 self._refresh_decision_action_for_final_result(
                     result,
                     report_type=report_type.value,
