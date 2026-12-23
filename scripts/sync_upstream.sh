@@ -111,6 +111,9 @@ keep_fork_workflows() {
     fi
     # 已存在的 workflow 文件：恢复为本仓 HEAD 版本（含解决合并冲突）
     git checkout HEAD -- .github/workflows 2>/dev/null || true
+    # workflow 契约测试必须与本仓独立维护的 workflow 版本配套，否则上游 CI 改动
+    # 会让本仓契约测试红灯（2026-12-23 合并 28 个上游提交时暴露）。
+    git checkout HEAD -- tests/test_ci_workflow_contract.py 2>/dev/null || true
     echo "  已保留本仓 workflow 版本（剥离上游 workflow 改动，新增 $n 个已移除）"
 }
 
