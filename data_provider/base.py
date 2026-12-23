@@ -475,6 +475,10 @@ class DataFetchError(Exception):
     pass
 
 
+class UnsupportedTargetError(DataFetchError):
+    """The source does not cover this target. This is not a provider outage."""
+
+
 class RateLimitError(DataFetchError):
     """API 速率限制异常"""
     pass
@@ -836,6 +840,8 @@ class DataFetcherManager:
         "TushareFetcher": {"cn", "hk"},
         "TickPlusFetcher": {"cn"},
         "TickFlowFetcher": {"cn"},
+        # 只补普通 A 股日 K；未配置 Key 时不会进入数据源列表
+        "HiThinkFetcher": {"cn"},
         # 妙想为垂直补充数据源（资金流/筹码分布），不提供日线行情
         "MiaoxiangFetcher": set(),
         "PytdxFetcher": {"cn"},
@@ -1101,9 +1107,9 @@ class DataFetcherManager:
         visited = set()
         while isinstance(current, BaseException) and id(current) not in visited:
             visited.add(id(current))
-            if isinstance(current, TusharePermissionError):
-                # Endpoint permission is not evidence of a provider outage. Preserve
-                # previous network failures and release any half-open probe reservation.
+            if isinstance(current, (TusharePermissionError, UnsupportedTargetError)):
+                # Permission and unsupported-target errors are not provider outages.
+                # Preserve previous network failures and release any half-open probe.
                 cls._daily_source_health.record_inconclusive(key)
                 return
             current = current.__cause__ or current.__context__
@@ -2126,7 +2132,8 @@ class DataFetcherManager:
           2. PytdxFetcher (Priority 2) - 通达信
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
-          5. TencentFetcher (Priority 5) - A 股最终兜底
+          5. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置 A 股日线源的最后一家
+        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，默认排在腾讯之后；其他源优先级大于 100 时排到它前面
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
@@ -2214,6 +2221,13 @@ class DataFetcherManager:
         self._ensure_concurrency_guards()
         with self._fetchers_lock:
             tickplus_key = (getattr(config, "tickplus_api_key", None) or "").strip()
+            hithink_key = (getattr(config, "hithink_finance_api_key", None) or "").strip()
+            hithink_fetchers = []
+            if hithink_key:
+                from .hithink_fetcher import HiThinkFetcher
+                hithink_fetchers.append(HiThinkFetcher(hithink_key))
+            else:
+                logger.debug("[data source init] skip unconfigured HiThinkFetcher")
             self._fetchers = [
                 *([TickPlusFetcher(tickplus_key, getattr(config, "tickplus_priority", 0))] if tickplus_key else []),
                 efinance,
@@ -2223,6 +2237,7 @@ class DataFetcherManager:
                 yfinance,
                 tencent,
                 *optional_fetchers,
+                *hithink_fetchers,
             ]
 
             # 按优先级排序（Tushare 如果配置了 Token 且初始化成功，优先级为 0）
@@ -2822,6 +2837,32 @@ class DataFetcherManager:
         setattr(quote, "stale_seconds", stale_seconds)
         setattr(quote, "is_stale", stale_seconds > int(ttl))
         return quote
+
+    def get_intraday_bars(
+        self,
+        stock_code: str,
+        *,
+        interval: str = "5m",
+        period: str = "1mo",
+    ) -> Optional[pd.DataFrame]:
+        """Fetch best-effort US intraday minute bars from configured fetchers."""
+        normalized = normalize_stock_code(stock_code)
+        for fetcher in self._fetchers:
+            getter = getattr(fetcher, "get_us_intraday_bars", None)
+            if not callable(getter):
+                continue
+            try:
+                bars = getter(normalized, period=period, interval=interval)
+                if isinstance(bars, pd.DataFrame) and not bars.empty:
+                    return bars
+            except Exception as e:
+                logger.debug(
+                    "[%s] Intraday bars fetch failed for %s: %s",
+                    getattr(fetcher, "name", type(fetcher).__name__),
+                    normalized,
+                    e,
+                )
+        return None
     
     def get_realtime_quote(self, stock_code: str, *, log_final_failure: bool = True,
                            analysis_target: Optional[AnalysisTarget] = None):

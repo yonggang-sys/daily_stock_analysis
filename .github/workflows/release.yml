@@ -29,7 +29,7 @@ env:
 jobs:
   validate-release:
     name: Validate Release Tag
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       release_tag: ${{ steps.release_ref.outputs.release_tag }}
       version: ${{ steps.release_ref.outputs.version }}
@@ -73,7 +73,7 @@ jobs:
   pre-release-gate:
     name: Pre-release Gate (${{ matrix.shard }}/3)
     needs: [validate-release]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -123,7 +123,7 @@ jobs:
   release-notes:
     name: Generate Release Notes
     needs: [validate-release]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
@@ -284,7 +284,7 @@ jobs:
   docker-merge-manifest:
     name: Docker Merge Multi-Arch Manifest & Attest
     needs: [validate-release, pre-release-gate, release-notes, docker-build, desktop-windows, desktop-macos]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
@@ -615,7 +615,7 @@ jobs:
 
   publish-release:
     name: Publish Atomic GitHub Release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [validate-release, pre-release-gate, release-notes, docker-merge-manifest, desktop-windows, desktop-macos]
     permissions:
       contents: write
