@@ -169,6 +169,33 @@ try_three_way_merge() {
         return 0
     fi
 
+    # .env.example 中双方同时往注释示例（# LLM_*MODELS=）追加模型名时，
+    # 取模型列表并集即可自动消解，避免阻塞无人值守同步。
+    if [ "$f" = ".env.example" ] && "$PYTHON" - "$tmp/merged" > "$tmp/resolved" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+pat = re.compile(r"^<<<<<<< ours\n(.*?)\n=======\n(.*?)\n>>>>>>> theirs$", re.M | re.S)
+def resolve(m):
+    o, t = m.group(1).strip(), m.group(2).strip()
+    if not (o.startswith("# ") and t.startswith("# ") and "MODELS=" in o and "MODELS=" in t):
+        return m.group(0)
+    prefix = o.split("MODELS=", 1)[0] + "MODELS="
+    om = [x.strip() for x in o.split("MODELS=", 1)[1].split(",") if x.strip()]
+    tm = [x.strip() for x in t.split("MODELS=", 1)[1].split(",") if x.strip()]
+    return prefix + ",".join(dict.fromkeys(om + tm))
+out = pat.sub(resolve, text)
+sys.stdout.buffer.write(out.encode("utf-8"))
+sys.exit(0 if "<<<<<<< " not in out else 1)
+PY
+    then
+        cp "$tmp/resolved" "$f"
+        git add -- "$f"
+        echo "  ✓ $f 注释示例冲突已按模型并集自动解决"
+        rm -rf "$tmp"
+        return 0
+    fi
+
     cp "$tmp/merged" "$f"
     conflict_n="$(grep -cE '^<<<<<<< ' "$tmp/merged" 2>/dev/null || echo '?')"
     echo "  ✗ $f 三方合并仍有 $conflict_n 处冲突，保留标记供诊断"
