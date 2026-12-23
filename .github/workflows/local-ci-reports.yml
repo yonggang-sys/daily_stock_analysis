@@ -797,7 +797,7 @@ jobs:
       - name: CI 取数产出（选股/热点/资金流）
         # 沙箱屏蔽东财 clist/push2his，本地无法复现；GitHub Runner 出网无屏蔽，在此产出。
         # 零 LLM 模式：main.py 可能在无 key 时跳过，此处始终运行以产出选股 reco.json。
-        if: always() && steps.dedup.outputs.skip != 'true'
+        if: false
         id: ci_emit
         env:
           # 网络优化：超时、重试、连接池、缓存 TTL
@@ -852,7 +852,7 @@ jobs:
           LATEST=$(ls -t reports/report_*.md 2>/dev/null | head -1) || true
           # 收集 ci_emit 结构化产物（零 LLM，独立产出）
           EMIT_FILES=""
-          for f in reco.json hotspot_leaders.json holding_fundflow.json; do
+          for f in ; do
             if [ -s "$f" ]; then EMIT_FILES="$EMIT_FILES $f"; fi
           done
           if [ -z "$LATEST" ] && [ -z "$EMIT_FILES" ]; then
@@ -905,7 +905,7 @@ jobs:
           if [ -f reports/market_review_latest.md ]; then git add -f reports/market_review_latest.md; fi
           if [ -f reports/market_review_latest.meta.json ]; then git add -f reports/market_review_latest.meta.json; fi
           # 方案A 产物（ci_emit 产出；缺失则跳过，不阻断发布）
-          for f in reco.json hotspot_leaders.json holding_fundflow.json; do
+          for f in ; do
             if [ -f "$f" ]; then git add -f "$f"; fi
           done
           # 跨 run 持久化：新闻缓存（DirectNewsSearchProvider 兜底用；缺失不阻断发布）
