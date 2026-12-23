@@ -119,6 +119,14 @@ keep_fork_workflows() {
         tests/test_daily_analysis_workflow_data_sources.py \
         tests/test_daily_analysis_workflow_llm_env.py \
         tests/test_daily_analysis_workflow_notification_env.py 2>/dev/null || true
+    # 上游新增的纯 workflow 契约测试（依赖上游 workflow 文件/结构）不进入本仓：
+    # 本仓 workflow 由自身独立维护，合入会直接导致 CI 红灯。
+    local upstream_wf_test
+    for upstream_wf_test in tests/test_issue_pr_automation.py; do
+        if [ -f "$upstream_wf_test" ] && ! git cat-file -e "HEAD:${upstream_wf_test}" 2>/dev/null; then
+            git rm -f --quiet -- "$upstream_wf_test" 2>/dev/null || true
+        fi
+    done
     echo "  已保留本仓 workflow 版本（剥离上游 workflow 改动，新增 $n 个已移除）"
 }
 
