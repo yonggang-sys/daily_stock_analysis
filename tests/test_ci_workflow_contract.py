@@ -49,11 +49,15 @@ def _expand_brace_pattern(pattern: str) -> list[str]:
 def _matches_every_rule(path: str, rules: list[str]) -> bool:
     def matches(rule: str) -> bool:
         patterns = _expand_brace_pattern(rule.removeprefix("!"))
-        matched = any(
-            fnmatchcase(path, pattern)
-            or (pattern.startswith("**/") and fnmatchcase(path, pattern[3:]))
-            for pattern in patterns
-        )
+        expanded: list[str] = []
+        for pattern in patterns:
+            expanded.append(pattern)
+            if pattern.startswith("**/"):
+                expanded.append(pattern[3:])
+            if "/**/" in pattern:
+                # dorny/paths-filter (picomatch) semantics: /**/ spans zero dirs.
+                expanded.append(pattern.replace("/**/", "/"))
+        matched = any(fnmatchcase(path, pattern) for pattern in expanded)
         return not matched if rule.startswith("!") else matched
 
     return all(matches(rule) for rule in rules)
@@ -73,6 +77,7 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "${{ steps.filter.outputs.backend_non_web == 'true' || "
         "steps.filter.outputs.backend_web_contract == 'true' || "
         "(github.event_name != 'pull_request' && "
+        "github.event_name != 'push' && "
         "steps.filter.outputs.backend_contract_assets == 'true') }}"
     )
     assert changes_job["outputs"]["backend_docs"] == (
@@ -182,7 +187,8 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         for step in docs_contract_job["steps"]
         if step["name"] == "✅ Docs and fixture contract tests"
     )
-    assert "grep -lE" in docs_test_step["run"]
+    assert "grep -rlE --include='test_*.py'" in docs_test_step["run"]
+    assert "LC_ALL=C sort" in docs_test_step["run"]
     assert '"$grep_rc" -eq 1' in docs_test_step["run"]
     assert '"$grep_rc" -ne 0' in docs_test_step["run"]
     assert 'pytest -m "not network"' in docs_test_step["run"]
@@ -415,11 +421,14 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["apps/dsa-web/src/pages/__tests__/PortfolioPage.test.tsx"]) == (
         False,
         False,
-        False,
+        True,
         True,
         False,
         False,
     )
+    assert outputs(["apps/dsa-web/vite.config.test.ts"])[2] is False
+    assert outputs(["apps/dsa-desktop/tests/main.test.js"])[5] is False
+    assert outputs(["apps/dsa-desktop/preload.test.js"])[5] is False
     assert outputs(["apps/dsa-web/tests/ui_governance.test.ts"]) == (
         False,
         False,

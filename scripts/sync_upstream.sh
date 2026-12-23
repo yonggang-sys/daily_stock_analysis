@@ -119,15 +119,22 @@ keep_fork_workflows() {
         tests/test_daily_analysis_workflow_data_sources.py \
         tests/test_daily_analysis_workflow_llm_env.py \
         tests/test_daily_analysis_workflow_notification_env.py 2>/dev/null || true
-    # 上游新增的纯 workflow 契约测试（依赖上游 workflow 文件/结构）不进入本仓：
-    # 本仓 workflow 由自身独立维护，合入会直接导致 CI 红灯。
-    local upstream_wf_test
-    for upstream_wf_test in tests/test_issue_pr_automation.py; do
-        if [ -f "$upstream_wf_test" ] && ! git cat-file -e "HEAD:${upstream_wf_test}" 2>/dev/null; then
+    # 上游新增的纯 workflow 契约测试（断言上游 workflow 文件/结构）不进入本仓：
+    # 本仓 workflow 由自身独立维护，任何新增的、引用 .github/workflows/ 的测试都会导致 CI 红灯。
+    # 按本次合并 staged 新增文件通用识别，避免每次上游新增此类测试都要手工加名单。
+    local upstream_wf_test removed_wf_tests=0
+    while IFS= read -r upstream_wf_test; do
+        [ -z "$upstream_wf_test" ] && continue
+        case "$upstream_wf_test" in
+            tests/*test_*.py) ;;
+            *) continue ;;
+        esac
+        if [ -f "$upstream_wf_test" ] && grep -qE '(\.github/workflows/|"\.github"[[:space:]]*/[[:space:]]*"workflows"|WORKFLOWS|workflows/)' "$upstream_wf_test"; then
             git rm -f --quiet -- "$upstream_wf_test" 2>/dev/null || true
+            removed_wf_tests=$((removed_wf_tests + 1))
         fi
-    done
-    echo "  已保留本仓 workflow 版本（剥离上游 workflow 改动，新增 $n 个已移除）"
+    done <<< "$(git diff --cached --name-only --diff-filter=A -- tests 2>/dev/null || true)"
+    echo "  已保留本仓 workflow 版本（剥离上游 workflow 改动，新增 $n 个、上游 workflow 契约测试 $removed_wf_tests 个已移除）"
 }
 
 # 三方合并单个冲突文件。
